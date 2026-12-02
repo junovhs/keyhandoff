@@ -40,11 +40,12 @@ Linux means X11. Wayland isn't supported yet on any row. macOS means 10.15 or la
 |---|---|---|---|---|
 | Loaders and `keyhandoff run` | yes | yes | yes | A named pipe on Windows, a Unix socket on Linux and macOS. On macOS the app links the `keyhandoff` command into `/usr/local/bin` when it can. |
 | Approvals bound to the exact command and its files | yes | yes | yes | Shared code. |
-| AI coding agents recognised, saved approvals don't count | yes | yes | yes | |
+| AI coding agents recognised, saved approvals don't count | partly (PAR-11) | yes | yes | On Windows, `Snapshot` currently checks executable names only and misses Node/script-hosted agents (`claude-code`, `@openai/codex`, `gemini-cli`) and `CLAUDECODE=1`. |
 | Approve for one agent session | yes | yes | yes | |
 | Unattended jobs (services, scheduled tasks, cron, systemd, launchd) can't create a lasting approval, and use only ones a person marked for background runs | yes | yes | yes | Windows: services, Task Scheduler, WMI. Linux: cron, at, systemd system and user services and timers, `systemd-run --user` (even with `--pty`). macOS: cron, at, launchd agents and daemons. The marking is shared core logic. |
 | Lasting approvals confirmed by the OS's own prompt | no (FEAT-19) | no (PAR-06) | no (ISS-14) | Windows Hello on Windows; polkit on Linux; Touch ID on macOS. |
 | Type a saved key into a field | partly (HAND-87) | yes | partly (ISS-10) | Windows uses `SendInput` (`KEYEVENTF_UNICODE`) and UI Automation (`IsPassword`); built, live keystrokes not yet checked on an unlocked desktop. X11 only on Linux. macOS uses Accessibility, which you allow once; built, keystrokes not yet checked by hand. |
+| Detailed, queryable local audit log (`keyhandoff log`) | no (FEAT-34) | no (FEAT-34) | no (FEAT-34) | Shared core sealed append-only log + `keyhandoff log` JSONL CLI (ADR 0007, FEAT-34, FEAT-35, FEAT-36). |
 
 ## Stand-ins under `keyhandoff run`
 
