@@ -106,6 +106,7 @@ pub struct Target {
     /// The app's bundle id and name, which the shared controller checks
     /// against the chat and mail apps it refuses.
     pub class: String,
+    pub password: bool,
     pid: libc::pid_t,
     element: Cf,
 }
@@ -209,7 +210,7 @@ fn describe(pid: libc::pid_t) -> Result<Target> {
     let class = format!("{bundle} {name}").trim().to_string();
     let title = app.attribute("AXFocusedWindow").and_then(|w| w.attribute("AXTitle")).and_then(|t| t.string()).unwrap_or_default();
     let title = if title.is_empty() { name.clone() } else if name.is_empty() { title } else { format!("{title} ({name})") };
-    Ok(Target { title, class, pid, element })
+    Ok(Target { title, class, password: false, pid, element })
 }
 
 /// The app's bundle id and its name as the Dock shows it.

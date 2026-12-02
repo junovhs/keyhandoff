@@ -12,8 +12,7 @@ mod keys;
 mod pipe;
 mod process;
 mod protect;
-
-pub(crate) use super::typing_unsupported as typing;
+pub mod typing;
 
 pub use capture::arm_capture;
 pub use clipboard::{offer_file, offer_text, read_clipboard};
@@ -133,10 +132,10 @@ pub fn user_name() -> Option<String> {
     std::env::var("USERNAME").ok()
 }
 
-/// Keep a panel from ever taking keyboard focus. The window's
-/// `focusable: false` in tauri.conf.json already does this on Windows.
-pub fn never_take_focus(_panel: &tauri::WebviewWindow) -> tauri::Result<()> {
-    Ok(())
+/// Keep a panel from ever taking keyboard focus, even when clicked or shown,
+/// so typing never moves focus away from the destination field.
+pub fn never_take_focus(panel: &tauri::WebviewWindow) -> tauri::Result<()> {
+    typing::make_non_activating(panel)
 }
 
 /// For tests: the backend a profile from before key slots kept its master

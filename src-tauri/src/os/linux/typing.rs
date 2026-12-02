@@ -21,6 +21,8 @@ pub struct Target {
     /// `WM_CLASS`, which the shared controller checks against the chat and
     /// mail apps it refuses.
     pub class: String,
+    /// X11 cannot verify whether the focused control is a password field.
+    pub password: bool,
     pid: u32,
 }
 
@@ -168,6 +170,7 @@ impl Desktop {
             window,
             focus,
             class,
+            password: false,
             pid,
         }))
     }

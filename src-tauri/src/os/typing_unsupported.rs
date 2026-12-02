@@ -1,5 +1,5 @@
-//! Typing a key into another app's field, where no backend is built yet
-//! (Windows: HAND-14). Same interface as `linux/typing.rs` and `macos/typing.rs`.
+//! Typing a key into another app's field, where no backend is built yet.
+//! Same interface as `linux/typing.rs`, `macos/typing.rs` and `windows/typing.rs`.
 
 #[derive(Clone, PartialEq)]
 pub struct Target {
@@ -7,13 +7,14 @@ pub struct Target {
     /// The app's identity, which the shared controller checks against the
     /// chat and mail apps it refuses.
     pub class: String,
+    pub password: bool,
 }
 
 pub struct Desktop;
 
 impl Desktop {
     pub fn open() -> Result<Self, String> {
-        Err("Typing is available on macOS and Linux X11. Windows support is still to come.".into())
+        Err("Typing is available on Windows, macOS and Linux X11.".into())
     }
 
     pub fn capture(&self) -> Result<Option<Target>, String> {

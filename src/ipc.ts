@@ -355,6 +355,7 @@ export interface TypingView {
   revision: number;
   key: KeyView | null;
   target: string | null;
+  password: boolean;
   ends_at: number;
   message: string | null;
   busy: boolean;

@@ -44,7 +44,7 @@ export function TypingPanel() {
         {busy ? <><h1 className="title">Typing…</h1><p className="lede">Keep the destination field selected.</p></> : armed ? <>
           <div className="typing-heading"><h1 className="title">{view!.key!.label}</h1><span className="typing-clock" aria-hidden="true">Armed · {seconds}s</span></div>
           <p className="lede">Click the field you want to fill, then click Type here.</p>
-          <p className="typing-warning">This field may show your key. Check the destination before typing.</p>
+          {!view?.password && <p className="typing-warning">This field may show your key. Check the destination before typing.</p>}
           <button className="btn primary typing-confirm" disabled={!view?.target} title={view?.target ?? undefined} onClick={() => void send()}>
             {view?.target ? `Type into ${view.target}` : "Click a destination field first"}
           </button>

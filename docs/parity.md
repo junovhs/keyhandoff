@@ -44,7 +44,7 @@ Linux means X11. Wayland isn't supported yet on any row. macOS means 10.15 or la
 | Approve for one agent session | yes | yes | yes | |
 | Unattended jobs (services, scheduled tasks, cron, systemd, launchd) can't create a lasting approval, and use only ones a person marked for background runs | yes | yes | yes | Windows: services, Task Scheduler, WMI. Linux: cron, at, systemd system and user services and timers, `systemd-run --user` (even with `--pty`). macOS: cron, at, launchd agents and daemons. The marking is shared core logic. |
 | Lasting approvals confirmed by the OS's own prompt | no (FEAT-19) | no (PAR-06) | no (ISS-14) | Windows Hello on Windows; polkit on Linux; Touch ID on macOS. |
-| Type a saved key into a field | no (HAND-14) | yes | partly (ISS-10) | X11 only on Linux. macOS uses Accessibility, which you allow once; built, keystrokes not yet checked by hand. |
+| Type a saved key into a field | partly (HAND-87) | yes | partly (ISS-10) | Windows uses `SendInput` (`KEYEVENTF_UNICODE`) and UI Automation (`IsPassword`); built, live keystrokes not yet checked on an unlocked desktop. X11 only on Linux. macOS uses Accessibility, which you allow once; built, keystrokes not yet checked by hand. |
 
 ## Stand-ins under `keyhandoff run`
 
