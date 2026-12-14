@@ -1,6 +1,6 @@
 # ADR 0007: Sealed, tamper-evident local audit log with `keyhandoff log` CLI
 
-**Status:** accepted
+**Status:** superseded by [DEC-12](../decisions/DEC-12.md) on 2026-12-14. The original record below is historical. Sealed local history remains a later goal. Broad queries and plaintext mirrors are outside v1.
 **Date:** 2026-12-02
 **Work:** FEAT-34, FEAT-35, FEAT-36 (and FEAT-21 mirrors the same events to OS system logs)
 

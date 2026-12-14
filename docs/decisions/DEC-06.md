@@ -6,8 +6,8 @@ evidence = ["DOC-03", "FEAT-21", "FEAT-34", "FEAT-35", "FEAT-36", "SR-05", "base
 id = "DEC-06"
 revised_at = "2026-12-02T18:34:08.9567618Z"
 scope = ["src-tauri/src/audit.rs", "src-tauri/src/core.rs", "src-tauri/src/store.rs", "src-tauri/src/bin/keyhandoff-cli.rs", "docs/adr/0007-sealed-queryable-audit-log.md"]
-status = "accepted"
-superseded_by = []
+status = "superseded"
+superseded_by = ["DEC-12"]
 supersedes = []
 title = "Detailed local audit log is sealed and tamper-evident on disk, queried as JSONL via keyhandoff log"
 
