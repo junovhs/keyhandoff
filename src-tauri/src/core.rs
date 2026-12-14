@@ -3284,6 +3284,42 @@ mod tests {
         assert_eq!(h.lock().approvals.len(), 1, "still only the person's approval");
     }
 
+    #[test]
+    fn codex_desktop_baseline_prompts_for_each_request() {
+        let me = app("Codex Desktop");
+        let h = &me.handoff;
+        h.lock().vault.add("Baseline", None, None, &Secret::new(KEY.to_vec()), Keep::Forever, now());
+        let project = me.data.join("project");
+        let sibling = me.data.join("sibling");
+        for folder in [&project, &sibling] {
+            let status = std::process::Command::new("git")
+                .args(["init", "--quiet", "--template="])
+                .arg(folder)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .status()
+                .unwrap();
+            assert!(status.success(), "initialize disposable repository");
+        }
+
+        // Replay the normalized Windows process classification from AUTH-01.
+        let origin = Some("a Windows service or scheduled task");
+        for folder in [&project, &project, &sibling] {
+            let mut agent = peer("keyhandoff.exe", folder.to_str().unwrap());
+            agent.agent = Some("Codex".into());
+            let pending = ask_from(h, &agent, "Baseline", origin);
+            let shown = asked(h);
+            assert_eq!(shown.agent.as_deref(), Some("Codex"));
+            assert_eq!(shown.unattended, origin);
+            assert!(shown.session.is_none());
+            assert!(!shown.extends);
+            h.answer_request(shown.id, Answer::Once).unwrap();
+            assert!(pending.join().unwrap().is_ok());
+            assert!(h.view().program.is_none());
+        }
+        assert!(h.lock().approvals.is_empty());
+    }
+
     /// Wait for a program to be asking, then answer it.
     fn answer_when_asked(h: &Handoff, answer: Answer) -> ProgramView {
         for _ in 0..500 {

@@ -167,6 +167,38 @@ fn unattended_launches_are_distinguished_from_the_interactive_shell() {
     assert_eq!(unattended_origin(["cmd.exe", "explorer.exe", "svchost.exe"], false), None);
 }
 
+#[cfg(test)]
+#[test]
+fn codex_desktop_ancestry_reports_both_agent_and_unattended_origin() {
+    // AUTH-01 baseline. AUTH-06 should keep the agent classification and
+    // remove the unattended origin when this interactive chain has no scheduler.
+    let ancestry = [
+        "pwsh.exe",
+        "codex.exe",
+        "ChatGPT.exe",
+        "ChatGPT.exe",
+        "sihost.exe",
+        "svchost.exe",
+        "services.exe",
+    ];
+    let snapshot = Snapshot(
+        ancestry
+            .iter()
+            .enumerate()
+            .map(|(index, name)| (index as u32 + 1, (index as u32 + 2, (*name).to_owned())))
+            .collect(),
+    );
+    let argv = ["codex.exe".to_owned(), "app-server".to_owned()];
+
+    assert_eq!(super::super::tree::agent(&snapshot, 1).as_deref(), Some("Codex"));
+    assert!(!is_dedicated_cli("codex.exe", &argv));
+    assert_eq!(unattended_origin(ancestry, false), Some("a Windows service or scheduled task"));
+}
+
+fn is_dedicated_cli(name: &str, argv: &[String]) -> bool {
+    argv.len() == 1 || (name.eq_ignore_ascii_case("codex.exe") && argv.get(1).is_some_and(|arg| arg == "exec"))
+}
+
 /// Kept here rather than in `os::tree`: on Windows each process stays open
 /// for the whole check (so its pid can't be reused mid-walk) and the image
 /// must be a console program, read from its PE header.
@@ -198,8 +230,7 @@ pub fn agent_session(mut pid: u32, expected: &str) -> Option<AgentProcess> {
             let argv = split_command_line(&parameter_string(handle, 0x70)?);
             // A bare interactive CLI or a single Codex exec job. Other modes
             // (including app-server and Desktop helpers) stay request-only.
-            let dedicated = argv.len() == 1 || (name.eq_ignore_ascii_case("codex.exe") && argv.get(1).is_some_and(|a| a == "exec"));
-            if !dedicated || !console_image(&image)? {
+            if !is_dedicated_cli(name, &argv) || !console_image(&image)? {
                 return None;
             }
             return Some(AgentProcess { pid, created: birth, image });
