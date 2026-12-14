@@ -1,15 +1,15 @@
 # Releasing
 
-Installed copies install any update signed with the updater key, so that key decides what runs on every user's computer. It lives only on the owner's signing drive. CI builds and drafts each release but can't sign it, so taking over the GitHub account can't ship an update ([ADR 0005](adr/0005-a-github-takeover-cannot-ship-an-update.md)).
+Installed copies install any update signed with the updater key, so that key decides what runs on every user's computer. The owner keeps it offline between releases. CI builds and drafts each release but can't sign it, so taking over the GitHub account can't ship an update ([ADR 0005](adr/0005-a-github-takeover-cannot-ship-an-update.md)).
 
 ## A release, step by step
 
 1. **Bump and describe.** Set `version` in `src-tauri/Cargo.toml` and add its section to `CHANGELOG.md`, then land both on `main`.
 2. **CI drafts it.** The `release` workflow builds the Windows installer, the `.deb` and the AppImage, and creates a **draft** release with them and `SHA256SUMS`. A draft has no tag. Installed copies and the website can't see it. The `draft` step's log prints the hashes.
-3. **Sign it on your machine.** Plug in and unlock the signing drive, then from a checkout of `main`:
+3. **Sign it on your machine.** Make the offline key available for this signing run. From a trusted checkout of `main`, supply its local path as shown below.
 
    ```bash
-   TAURI_SIGNING_PRIVATE_KEY_PATH=/path/to/drive/keyhandoff.key scripts/sign-release.sh 0.2.0
+   TAURI_SIGNING_PRIVATE_KEY_PATH=/path/to/keyhandoff.key scripts/sign-release.sh 0.2.0
    ```
 
    The script:
@@ -22,46 +22,26 @@ Installed copies install any update signed with the updater key, so that key dec
    - uploads the signatures and `latest.json`.
 4. **Publish.** The script asks `Publish v0.2.0 to everyone now?`. Answering `y` publishes the release. That creates the tag, the script deploys the website from your computer so its download links follow (`scripts/deploy-site.sh`), and installed copies take it **48 hours after you signed it** (SR-14). That window is for noticing a release you didn't make: GitHub emails you about every release, so pull any you don't recognise. There's no way to skip the wait yet, so even an urgent fix takes two days to reach installed copies; new downloads from the website get it at once. Any other answer leaves a signed draft; publish it later with `gh release edit v0.2.0 --draft=false --latest`.
 
-**Publishing before you can sign.** If the signing drive isn't at hand, you can publish the draft from its GitHub page (**Publish release**). New downloads work at once; installed copies don't see the release yet, because it has no `latest.json`. When you have the key, run `scripts/sign-release.sh VERSION` as usual: it accepts the published release, compares hashes the same way (so still check them against the `draft` step's log), uploads the signatures and `latest.json`, and deploys the website. The 48-hour wait for installed copies starts then.
-5. **Unplug the signing drive.**
+**Publishing before you can sign.** If the signing key isn't available, you can publish the draft from its GitHub page (**Publish release**). New downloads work at once; installed copies don't see the release yet, because it has no `latest.json`. When you have the key, run `scripts/sign-release.sh VERSION` as usual: it accepts the published release, compares hashes the same way (so still check them against the `draft` step's log), uploads the signatures and `latest.json`, and deploys the website. The 48-hour wait for installed copies starts then.
+5. **Take the key offline again**, even if signing failed. Remove temporary copies and disconnect any signing media.
 
 The script needs `gh` (signed in), `git`, `jq`, `node`, `npx` and `sha256sum`. Git Bash on Windows has all of them once `gh` and Node are installed.
 
-## The signing drive
+## Offline custody
 
-- An encrypted USB drive (BitLocker To Go or VeraCrypt) used for nothing else. It holds the updater private key (`keyhandoff.key`) and nothing secret besides.
-- The key's password is a passphrase that isn't stored anywhere on a computer.
-- Keep a second copy of the drive somewhere else, such as a safe deposit box or a fireproof safe at home. Losing every copy means users must reinstall by hand to get the next update, until SR-15 adds a spare key.
-- Plug it in only to sign.
+Keep the updater key and its passphrase offline and separate. An encrypted removable drive is one option. Keep a recoverable offline backup in a second safe location. Losing every copy means installed users must reinstall by hand until SR-15 adds a spare key.
 
 ## One-time switch from CI signing
 
-Until SR-13, CI signed releases with the `TAURI_SIGNING_PRIVATE_KEY` repository secret. GitHub never shows a secret again, so the switch depends on whether you still have the key file that secret came from.
-
-**If you have the original key file** (for example `~/.tauri/keyhandoff.key` on the machine that made it, or a copy in a password manager):
-
-1. Copy it to the signing drive and delete every other copy.
-2. Delete the `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` secrets under **Settings → Secrets and variables → Actions**.
-
-Nothing changes for installed copies.
-
-**If the secret is the only copy:**
-
-1. On the signing drive, make a new key: `npx tauri signer generate -w /path/to/drive/keyhandoff.key`, with a new passphrase.
-2. Put the new public key (the `.pub` file's contents) in `plugins.updater.pubkey` in `src-tauri/tauri.conf.json`, and land it with the next version bump.
-3. Delete both secrets.
-
-Copies already installed trust the old key, so they won't accept updates signed with the new one. Their users install the next release by hand once, from the website, and updates work again from then on. Only v0.1.0, a pre-release, is affected.
-
-Either way, delete the secrets. While they exist, anyone who controls the account could still sign with them.
+The owner completed the switch on 2026-11-20 (SR-17). Both `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` were removed from repository secrets. The original key was retained offline, so installed copies still trust the same public key. Keep signing material out of CI.
 
 ## What this does and doesn't stop
 
 - **A GitHub takeover** can change code, run CI and publish releases, but it can't sign them. Installed copies refuse an unsigned or wrongly signed package.
 - **A package swapped on the draft after CI built it** no longer matches the hashes in the `draft` step's log. The script's own `SHA256SUMS` check only catches damage in transit, since whoever swaps a package can swap that file too, so compare with the log. Sign only drafts you started with a version bump.
 - **A build CI itself was made to produce wrongly** (a changed workflow, say) has matching hashes everywhere. Read the commits since the last release before signing. Reproducible builds (SR-16) will let anyone check a package against the source.
-- **A stolen signing drive** is still protected by the key's passphrase.
-- **Your own computer, if compromised while the drive is plugged in,** could sign something else. Keep the drive in only for the minute it takes.
+- **A stolen copy of the key** is still protected by the key's passphrase.
+- **Your own computer, if compromised while the key is available,** could sign something else. Limit access to the signing run.
 
 ## The website
 
