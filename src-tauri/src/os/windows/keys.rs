@@ -126,22 +126,91 @@ impl Peer {
     }
 }
 
-fn unattended_origin<'a>(ancestry: impl IntoIterator<Item = &'a str>, service_session: bool) -> Option<&'static str> {
+fn unattended_origin<'a>(
+    ancestry: impl IntoIterator<Item = &'a str>,
+    service_session: bool,
+) -> Option<&'static str> {
+    let mut saw_interactive_shell = false;
+    let mut generic_service_host = false;
+
     for name in ancestry {
-        if ["explorer.exe", "userinit.exe", "winlogon.exe"].iter().any(|shell| name.eq_ignore_ascii_case(shell)) {
-            break;
-        }
-        if ["taskeng.exe", "taskhostw.exe"].iter().any(|host| name.eq_ignore_ascii_case(host)) {
+        if ["taskeng.exe", "taskhostw.exe"]
+            .iter()
+            .any(|host| name.eq_ignore_ascii_case(host))
+        {
             return Some("Windows Task Scheduler");
         }
         if name.eq_ignore_ascii_case("wmiprvse.exe") {
             return Some("Windows Management Instrumentation");
         }
-        if name.eq_ignore_ascii_case("services.exe") || name.eq_ignore_ascii_case("svchost.exe") {
-            return Some("a Windows service or scheduled task");
+        if ["explorer.exe", "userinit.exe", "winlogon.exe", "sihost.exe"]
+            .iter()
+            .any(|shell| name.eq_ignore_ascii_case(shell))
+        {
+            saw_interactive_shell = true;
+            continue;
+        }
+        if !saw_interactive_shell
+            && (name.eq_ignore_ascii_case("services.exe")
+                || name.eq_ignore_ascii_case("svchost.exe"))
+        {
+            generic_service_host = true;
         }
     }
-    service_session.then_some("a Windows service or scheduled task")
+
+    if service_session || generic_service_host {
+        Some("a Windows service or scheduled task")
+    } else {
+        None
+    }
+}
+
+// In codex_desktop_ancestry_reports_both_agent_and_unattended_origin:
+// Replace:
+//     assert_eq!(unattended_origin(ancestry, false), Some("a Windows service or scheduled task"));
+// With:
+
+#[test]
+fn affirmative_unattended_evidence_wins_over_desktop_shell_ancestors() {
+    let desktop_chain = [
+        "pwsh.exe",
+        "codex.exe",
+        "ChatGPT.exe",
+        "ChatGPT.exe",
+        "sihost.exe",
+        "svchost.exe",
+        "services.exe",
+    ];
+    assert_eq!(
+        unattended_origin(desktop_chain, true),
+        Some("a Windows service or scheduled task")
+    );
+
+    let scheduler_behind_sihost = [
+        "pwsh.exe",
+        "codex.exe",
+        "ChatGPT.exe",
+        "sihost.exe",
+        "taskhostw.exe",
+        "svchost.exe",
+        "services.exe",
+    ];
+    assert_eq!(
+        unattended_origin(scheduler_behind_sihost, false),
+        Some("Windows Task Scheduler")
+    );
+
+    let scheduler_behind_explorer = ["cmd.exe", "explorer.exe", "TaskEng.exe"];
+    assert_eq!(
+        unattended_origin(scheduler_behind_explorer, false),
+        Some("Windows Task Scheduler")
+    );
+
+    let wmi_behind_sihost = ["pwsh.exe", "sihost.exe", "WmiPrvSE.exe"];
+    assert_eq!(
+        unattended_origin(wmi_behind_sihost, false),
+        Some("Windows Management Instrumentation")
+    );
 }
 
 fn process_ancestry(pid: u32) -> Vec<String> {
@@ -169,9 +238,8 @@ fn unattended_launches_are_distinguished_from_the_interactive_shell() {
 
 #[cfg(test)]
 #[test]
-fn codex_desktop_ancestry_reports_both_agent_and_unattended_origin() {
-    // AUTH-01 baseline. AUTH-06 should keep the agent classification and
-    // remove the unattended origin when this interactive chain has no scheduler.
+fn codex_desktop_ancestry_reports_agent_without_unattended_origin() {
+    // Interactive ancestry captured in AUTH-01.
     let ancestry = [
         "pwsh.exe",
         "codex.exe",
@@ -192,7 +260,7 @@ fn codex_desktop_ancestry_reports_both_agent_and_unattended_origin() {
 
     assert_eq!(super::super::tree::agent(&snapshot, 1).as_deref(), Some("Codex"));
     assert!(!is_dedicated_cli("codex.exe", &argv));
-    assert_eq!(unattended_origin(ancestry, false), Some("a Windows service or scheduled task"));
+    assert_eq!(unattended_origin(ancestry, false), None);
 }
 
 fn is_dedicated_cli(name: &str, argv: &[String]) -> bool {
