@@ -33,6 +33,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -91,9 +92,10 @@ struct swap {
     size_t longest, shortest;
 };
 static struct swap swaps[MAX_SWAPS];
-static int swap_count = -1; /* -1: not asked yet */
+static int swap_count;
 static char *blocked[MAX_BLOCKED];
 static int blocked_count;
+static atomic_int swaps_loaded;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 /* Set while this hook talks to KeyHandoff, so its own socket calls pass. */
 static __thread int talking;
@@ -420,29 +422,42 @@ static void swap_base64(unsigned char *buf, size_t n, const struct swap *s, cons
     }
 }
 
-/* The run's placeholders, asked for once: "placeholder\thost,host\tca" per
- * line, and destinations to refuse, "!destination" per line. */
-static void load_swaps(void) {
-    if (swap_count >= 0) return;
-    swap_count = 0;
-    char request[160], *reply = malloc(64 * 1024);
-    if (!reply) return;
+/* The run's placeholders, "placeholder\thost,host\tca" per line, and
+ * destinations to refuse, "!destination" per line. */
+static int load_swaps(void) {
+    const size_t capacity = 64 * 1024;
+    char request[160], *reply = malloc(capacity);
+    if (!reply) return 0;
     snprintf(request, sizeof request, "{\"hook\":\"%s\"}\n", token);
     int fd = send_line(request);
     if (fd < 0) {
         free(reply);
-        return;
+        return 0;
     }
     size_t got = 0;
-    for (ssize_t r; got + 1 < 64 * 1024 && (r = recv(fd, reply + got, 64 * 1024 - 1 - got, 0)) > 0;) got += (size_t)r;
+    ssize_t received = 0;
+    while (got < capacity) {
+        received = recv(fd, reply + got, capacity - got, 0);
+        if (received < 0 && errno == EINTR) continue;
+        if (received <= 0) break;
+        got += (size_t)received;
+    }
     close(fd);
+    /* The daemon ends even an empty policy with a blank line. Check it
+     * before publishing anything so the next call can retry a failed load. */
+    if (received != 0 || !got || reply[got - 1] != '\n' ||
+        (got > 1 && reply[got - 2] != '\n')) {
+        free(reply);
+        return 0;
+    }
     reply[got] = 0;
     char *save = 0;
-    for (char *line = strtok_r(reply, "\n", &save); line && swap_count < MAX_SWAPS; line = strtok_r(0, "\n", &save)) {
+    for (char *line = strtok_r(reply, "\n", &save); line; line = strtok_r(0, "\n", &save)) {
         if (*line == '!') {
             if (blocked_count < MAX_BLOCKED && line[1]) blocked[blocked_count++] = strdup(line + 1);
             continue;
         }
+        if (swap_count >= MAX_SWAPS) continue;
         char *hosts = strchr(line, '\t');
         if (!hosts) continue;
         *hosts++ = 0;
@@ -460,13 +475,19 @@ static void load_swaps(void) {
         }
     }
     free(reply);
+    return 1;
 }
 
-static void ensure_loaded(void) {
-    if (swap_count >= 0) return;
+static int ensure_loaded(void) {
+    if (atomic_load_explicit(&swaps_loaded, memory_order_acquire)) return 1;
     pthread_mutex_lock(&lock);
-    load_swaps();
+    int loaded = atomic_load_explicit(&swaps_loaded, memory_order_relaxed);
+    if (!loaded && load_swaps()) {
+        atomic_store_explicit(&swaps_loaded, 1, memory_order_release);
+        loaded = 1;
+    }
     pthread_mutex_unlock(&lock);
+    return loaded;
 }
 
 static int is_blocked(const char *destination) {
@@ -1087,7 +1108,7 @@ static const void *swapped(SSL *ssl, const void *buf, size_t len, char **copy, s
     *out_n = len;
     plan->track = 0;
     if (!active || !buf || !len) return buf;
-    ensure_loaded();
+    if (!ensure_loaded()) return 0;
     char destination[256];
     destination_of(ssl, destination, sizeof destination);
     struct verdict v[MAX_SWAPS] = {{0}};
@@ -1206,13 +1227,16 @@ static int plain_leak(int fd, const struct sockaddr *to, const void *buf, size_t
     if (!active || talking || !buf || !len) return 0;
     char destination[80] = "";
     int named = 0;
-    if (swap_count < 0) {
+    if (!atomic_load_explicit(&swaps_loaded, memory_order_acquire)) {
         /* Not loaded yet: only an internet socket is worth asking KeyHandoff about. */
         if (to) name_address(to, destination, sizeof destination);
         else peer_of(fd, destination, sizeof destination);
         if (!*destination) return 0;
         named = 1;
-        ensure_loaded();
+        if (!ensure_loaded()) {
+            errno = ECONNREFUSED;
+            return 1;
+        }
     }
     const struct swap *s = placeholder_in(buf, len);
     if (!s) return 0;
@@ -1266,7 +1290,10 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags) {
 int connect(int fd, const struct sockaddr *to, socklen_t len) {
     REAL(int, connect, (int, const struct sockaddr *, socklen_t));
     if (active && !talking && to && (to->sa_family == AF_INET || to->sa_family == AF_INET6)) {
-        ensure_loaded();
+        if (!ensure_loaded()) {
+            errno = ECONNREFUSED;
+            return -1;
+        }
         char destination[80];
         name_address(to, destination, sizeof destination);
         if (address_blocked(destination)) {
@@ -1315,7 +1342,7 @@ static const struct swap *placeholder_in_name(const char *node, const char **dom
 int getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res) {
     REAL(int, getaddrinfo, (const char *, const char *, const struct addrinfo *, struct addrinfo **));
     if (active && !talking && node) {
-        ensure_loaded();
+        if (!ensure_loaded()) return EAI_AGAIN;
         if (is_blocked(node)) {
             say("refused a connection to", node);
             return EAI_NONAME;
