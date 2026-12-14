@@ -5,8 +5,8 @@ evidence = ["DOC-01", "SR-12", "SR-13", "SR-14", "SR-15", "SR-16", "base:020da54
 id = "DEC-03"
 revised_at = "2026-11-20T00:17:16.7709414Z"
 scope = [".github/workflows/", "src-tauri/src/update.rs", "docs/adr/0005-a-github-takeover-cannot-ship-an-update.md"]
-status = "accepted"
-superseded_by = []
+status = "superseded"
+superseded_by = ["DEC-08"]
 supersedes = []
 title = "A GitHub takeover can't ship an update"
 
