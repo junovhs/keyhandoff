@@ -40,7 +40,7 @@ export async function load(path = ".env", profile = undefined, { mask = true } =
     if (value.startsWith(PREFIX)) pointers[name] = value.slice(PREFIX.length).trim();
   }
   for (const [name, value] of readEnv(path)) {
-    if (value.startsWith(PREFIX) && (!(name in process.env) || name in pointers)) {
+    if (value.startsWith(PREFIX) && !(name in process.env)) {
       pointers[name] = value.slice(PREFIX.length).trim();
     }
   }

@@ -45,7 +45,7 @@ def load(path=".env", profile=None, mask=True):
     a real value is left alone. Returns the names of the variables set."""
     pointers = {var: value[len(PREFIX):].strip() for var, value in os.environ.items() if value.startswith(PREFIX)}
     for var, value in _read_env(path):
-        if value.startswith(PREFIX) and (var not in os.environ or var in pointers):
+        if value.startswith(PREFIX) and var not in os.environ:
             pointers[var] = value[len(PREFIX):].strip()
     if not pointers:
         return []

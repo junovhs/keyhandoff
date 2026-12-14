@@ -192,7 +192,7 @@ fn pointers(env_file: &Path) -> BTreeMap<String, String> {
         .collect();
     for (var, value) in read_env(env_file) {
         if let Some(name) = value.strip_prefix(PREFIX) {
-            if std::env::var_os(&var).is_none() || pointers.contains_key(&var) {
+            if std::env::var_os(&var).is_none() {
                 pointers.insert(var, name.trim().to_string());
             }
         }
@@ -245,6 +245,30 @@ fn find_program(name: &str) -> Option<PathBuf> {
 pub(crate) mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn process_pointer_wins_over_dotenv() {
+        // Isolate the environment from tests running in parallel.
+        if let Some(path) = std::env::var_os("KH_TEST_PRECEDENCE_FILE") {
+            let selected = pointers(Path::new(&path));
+            assert_eq!(selected["KEY"], "EnvKey");
+            assert_eq!(selected["FILE_ONLY"], "Fallback");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kh-precedence-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join(".env");
+        std::fs::write(&file, "KEY=handoff:DotEnvKey\nFILE_ONLY=handoff:Fallback").unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("process_pointer_wins_over_dotenv")
+            .env("KH_TEST_PRECEDENCE_FILE", &file)
+            .env("KEY", "handoff:EnvKey")
+            .env_remove("FILE_ONLY")
+            .status().unwrap();
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert!(status.success());
+    }
 
     #[test]
     fn options_take_the_command_after_the_flags() {
