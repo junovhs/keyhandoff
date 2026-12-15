@@ -6,6 +6,19 @@ creates a draft once both are on `main`.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-15
+
+- **No weekly renewal for unchanged jobs.** In Automations, choose
+  **Allow while locked** and confirm **Allow until revoked** once. Earlier
+  seven-day approvals are not extended automatically.
+- **After a restart**, unlock KeyHandoff once before the next scheduled
+  run. You can lock it again immediately. Keep the app running and stay
+  signed in to Windows. No keys are available to locked jobs before that
+  first unlock.
+- Locked permissions are encrypted on this computer and excluded from
+  backups. They contain no key values. Use **Stop locked access** to
+  withdraw permission without changing the schedule.
+
 ## [0.4.0] - 2026-12-15
 
 - **Automations.** Review scheduled PowerShell jobs on Windows, see the next

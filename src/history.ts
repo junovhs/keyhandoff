@@ -11,7 +11,9 @@ export const HISTORY: Release[] = [
     title: "Automations and Activity",
     notes: [
       "Open Automations to review supported Windows tasks, see their next run and pause or revoke access. Nothing runs during review.",
-      "Allow selected keys while locked for up to seven days. Stay signed in and keep KeyHandoff running. Quitting ends this access.",
+      "Choose Allow while locked and confirm Allow until revoked once. Older seven-day approvals stay temporary.",
+      "After restarting, unlock KeyHandoff once before the next run. You can lock it again immediately. Keep the app running.",
+      "Use Stop locked access whenever you want. Changing a job or its keys can require a new review.",
       "Open Activity to search recent key requests, decisions and exit results. An exit code of zero means the program reported success.",
     ],
   },
