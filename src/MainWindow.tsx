@@ -33,7 +33,7 @@ import { ArrowUpRight, Bot, Check, ChevronDown, Copy, Download, FileInput, Folde
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 export function MainWindow() {
-  const gate = useGate() as ReturnType<typeof useGate> & ({ overnight?: boolean } | null);
+  const gate = useGate() as ReturnType<typeof useGate> & ({ overnight?: boolean; open_automations?: boolean } | null);
   const open = gate?.state === "open" && !gate.recovery;
   const view = useView(open);
   const stage = useRef<HTMLDivElement>(null);
@@ -94,6 +94,13 @@ export function MainWindow() {
 
   const overlay = Boolean(view && (safeOn || sending || editing || security || code || settings || view.accepted || view.invited ||
     view.pairing || view.asked || view.added || view.import || view.import_receipt || view.alert || view.program));
+  const openedJobs = useRef(false);
+  useEffect(() => {
+    if (gate?.open_automations && open && view && !overlay && !openedJobs.current) {
+      openedJobs.current = true;
+      setAutomations(true);
+    }
+  }, [gate?.open_automations, open, view, overlay]);
   useLayoutEffect(() => { if (stage.current) stage.current.inert = overlay; }, [overlay]);
 
   return (
@@ -128,7 +135,7 @@ export function MainWindow() {
         <Presence show={Boolean(gate && !open)}>{gate && !open && <Gate gate={gate} />}</Presence>
         <Presence show={Boolean(view && !safeOn)}>{view && !safeOn && <Home view={view} run={run} onCard={() => void run(api.prepareCard())} onSend={() => setSending("pick")} onSettings={() => setSettings(true)} onCode={() => setCode(true)} />}</Presence>
       </main>
-      {open && view && automations && !overlay && <AutomationDialog remembered={view.remembered} onClose={() => setAutomations(false)} />}
+      {open && view && automations && !overlay && <AutomationDialog remembered={view.remembered} onSecurity={() => setSecurity(true)} onClose={() => setAutomations(false)} />}
       <Presence show={history} fx="pop" inMs={320} outMs={220}>{history && <HistoryDialog onClose={() => setHistory(false)} />}</Presence>
       <Presence show={Boolean(view && safeOn)} fx="fade">{view && safeOn && <SafeCopy view={view} />}</Presence>
       <Presence show={Boolean(view?.accepted)}>{view?.accepted && <AcceptSheet item={view.accepted} run={run} />}</Presence>
@@ -1213,13 +1220,13 @@ function describe(k: KeyView): string {
 type JobRow = {
   task: string; folder: string; command: string; keys: string[]; mapping: Record<string,string>; previous: string[];
   next: string; last: string; result: number; state: string; approved: boolean;
-  eligible: boolean; overnight: boolean; fingerprint: string; problem: string | null;
+  delivery: {blocked: string[]; direct_hosts: Record<string,string[]>; action: string}; overnight: boolean; fingerprint: string; problem: string | null;
 };
 type JobList = { rows: JobRow[]; warning: string | null; active: string[]; saved: [string,string,string,string[]][] };
 type JobEvent = { at: number; subject: string; action: string; keys: string[] };
 type JobChoice = { action: string; title: string; detail: string; row?: JobRow; task?: string; fingerprint?: string };
 const prettyTask = (name: string) => name.replace(/^\\/, "");
-function AutomationDialog({ remembered, onClose }: { remembered: boolean; onClose: () => void }) {
+function AutomationDialog({ remembered, onClose, onSecurity }: { remembered: boolean; onClose: () => void; onSecurity: () => void }) {
   const [activity, setActivity] = useState(false);
   const [list, setList] = useState<JobList | null>(null);
   const [events, setEvents] = useState<JobEvent[]>([]);
@@ -1245,7 +1252,7 @@ function AutomationDialog({ remembered, onClose }: { remembered: boolean; onClos
     finally { setBusy(false); }
   }
   useEffect(() => { void refresh(activity); }, [activity]);
-  useEffect(() => { if (body.current) body.current.scrollTop = 0; password.current?.focus(); }, [choice, activity]);
+  useEffect(() => { if (body.current) body.current.scrollTop = 0; if (!choice?.action.startsWith("arm-direct/")) password.current?.focus(); }, [choice, activity]);
   const change = (c: JobChoice | null) => { setChoice(c); setError(""); setNotice(""); };
   async function confirm(c: JobChoice) {
     setBusy(true); setError("");
@@ -1255,12 +1262,19 @@ function AutomationDialog({ remembered, onClose }: { remembered: boolean; onClos
       if (password.current) password.current.value = "";
       await pending;
       setChoice(null);
-      setNotice(c.action === "arm" ? "Permission saved. You can lock the vault now." : "Access updated. The Windows schedule hasn’t changed.");
+      setNotice(c.action.startsWith("arm") ? "Approved while locked. Keep KeyHandoff running. You can lock the vault now." : "Access updated. The Windows schedule hasn’t changed.");
       await refresh(false);
     } catch (e) { setError(String(e)); setBusy(false); }
   }
   const matching = events.filter(e => [e.subject,e.action,...e.keys].join(" ").toLowerCase().includes(filter.trim().toLowerCase()));
-  const needsPassword = choice?.action === "approve" || choice?.action === "arm";
+  const direct = choice?.action.startsWith("arm-direct/");
+  const needsPassword = choice?.action === "approve" || choice?.action.startsWith("arm");
+  function setup(r: JobRow) {
+    if (remembered) { onSecurity(); return; }
+    if (r.delivery.blocked.length) return;
+    change({action:r.delivery.action,row:r,title:"Allow until revoked",
+      detail:"Keep these keys available for this exact scheduled job when the vault locks. After a restart, unlock KeyHandoff once. You can stop access at any time."});
+  }
   const details = (r: JobRow) => <div className="job-facts">
     <strong>Variables and saved keys</strong>{Object.entries(r.mapping).map(([variable,key]) => <div key={variable}>{variable} → {key}</div>)}
     <strong>Folder</strong><div>{r.folder}</div>
@@ -1301,8 +1315,18 @@ function AutomationDialog({ remembered, onClose }: { remembered: boolean; onClos
           <h3>{choice.title}</h3>
           <strong>{prettyTask(choice.row?.task ?? choice.task ?? "")}</strong>
           <p>{choice.detail}</p>
+          {direct && choice.row && <section className="job-card">
+            <strong className="job-warn">PowerShell gets real keys</strong>
+            <p>PowerShell can use these keys anywhere. KeyHandoff cannot limit this job to the listed servers.</p>
+            {Object.entries(choice.row.delivery.direct_hosts).map(([name,hosts]) => <div key={name}><strong>{name}</strong> · {hosts.join(", ")}</div>)}
+            <p>Other programs keep their existing server settings.</p>
+          </section>}
           {choice.row && details(choice.row)}
-          {needsPassword && <><p className="job-warn">PowerShell receives the actual key values. Only approve scripts and folders you trust, including other files the script loads.</p>
+          {direct && <label style={{display:"flex",alignItems:"flex-start",gap:9,margin:"12px 0"}}>
+            <input style={{width:16,height:16,flexShrink:0}} type="checkbox" required/>
+            <span>I trust this job to receive the real keys while the vault is locked.</span>
+          </label>}
+          {needsPassword && <>{!direct && <p className="job-warn">PowerShell receives the actual key values. Only approve scripts and folders you trust, including other files the script loads.</p>}
             <label>Vault passphrase<input ref={password} type="password" autoComplete="off" required/></label></>}
           <button className="btn primary" disabled={busy}>{choice.title}</button>
           <button className="btn secondary" type="button" disabled={busy} onClick={() => change(null)}>Cancel</button>
@@ -1331,9 +1355,16 @@ function AutomationDialog({ remembered, onClose }: { remembered: boolean; onClos
                 <button className="job-link" onClick={() => change({action:"old",row:r,title:"Remove earlier approvals",detail:"Remove access to " + r.previous.join(", ") + " for this exact command and stop its locked access."})}>Remove earlier approvals</button></>}
               <details><summary>Review command and folder</summary>{details(r)}</details>
               {!r.problem && !r.approved && <button className="btn primary" onClick={() => change({action:"approve",row:r,title:"Approve background access",detail:"Allow this exact command and these keys in this folder whenever the vault is open. This includes other matching launches. Nothing runs now."})}>Review and approve</button>}
-              {r.approved && !r.overnight && (remembered ? <p>To lock the vault between runs, open Settings → Security, select Ask to unlock and save. Then return here.</p> : r.eligible ?
-                <button className="btn primary" onClick={() => change({action:"arm",row:r,title:"Allow until revoked",detail:"Only these keys stay in memory for this scheduled job while the vault is locked. This permission has no time limit. After a restart, unlock KeyHandoff once. You can lock it again immediately. Changes to the job or keys can require a new review."})}>Allow while locked</button> :
-                <p>Locked access requires your own permanent keys without server restrictions.</p>)}
+              {r.approved && !r.overnight && <>
+                {r.delivery.blocked.length > 0 && <div role="note">
+                  <strong className="job-warn">Locked access needs attention</strong>
+                  {r.delivery.blocked.map((reason,i) => <p key={i}>{reason}</p>)}
+                  <p>The job can still run with the vault open. Review its key list with the person who maintains the script.</p>
+                </div>}
+                {remembered && !r.delivery.blocked.length && <p>First choose <strong>Ask to unlock</strong> and save. You’ll return here to finish setup.</p>}
+                {!remembered && r.delivery.action.startsWith("arm-direct/") && <p>Review direct key access for {Object.keys(r.delivery.direct_hosts).join(", ")}.</p>}
+                <button className="btn primary" disabled={busy || r.delivery.blocked.length > 0} onClick={() => setup(r)}>Allow while locked</button>
+              </>}
               {r.approved && <button className="job-link" onClick={() => change({action:"pause",row:r,title:"Pause background access",detail:"Stop automatic access for all keys for this command. Personal approvals stay in place. Windows may still try to run it."})}>Pause</button>}
               {r.approved && <button className="job-link" onClick={() => change({action:"revoke",row:r,title:"Revoke command access",detail:"Remove all saved personal and scheduled approvals for this command in this folder. This does not stop a run already in progress."})}>Revoke access</button>}
             </>}

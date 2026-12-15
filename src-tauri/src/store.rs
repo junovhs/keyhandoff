@@ -95,6 +95,10 @@ pub struct Approval {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Overnight {
+    // Older permissions never authorized direct delivery of keys with a
+    // recognized server. Bind new consent to each exact saved host list.
+    #[serde(default)]
+    pub direct_hosts: std::collections::BTreeMap<String, Vec<String>>,
     pub task: String,
     pub fingerprint: String,
     pub binding: [u8; 32],
@@ -688,6 +692,7 @@ mod tests {
         let payload = keyhandoff_seal::Payload { label: "Stripe".into(), note: String::new(), secret: Secret::new(b"sk-synthetic-sealed".to_vec()) };
         let sealed = keyhandoff_seal::seal(&Identity::generate(), &request, &payload, 2).unwrap();
         let scope = Overnight {
+            direct_hosts: Default::default(),
             task: "Synthetic recurring job".into(), fingerprint: "synthetic".into(),
             binding: [42;32], program: "powershell.exe".into(), folder: Some(old_dir.clone()),
             keys: vec![(kept, "Dialpad".into())],

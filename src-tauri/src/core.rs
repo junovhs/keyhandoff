@@ -3721,8 +3721,8 @@ mod tests {
         let folder = base.join(&name);
         fs::create_dir(&folder).unwrap();
         let script = folder.join("night.ps1");
-        fs::write(&script, "if ($env:SYNTHETIC -ne 'dummy_overnight_value') {exit 37}; exit 0").unwrap();
-        fs::write(folder.join(".env"), "SYNTHETIC=handoff:Night").unwrap();
+        fs::write(&script, "if ($env:SYNTHETIC -ne 'dummy_overnight_value' -or $env:PROVIDER -ne 'sk-ant-synthetic') {exit 37}; exit 0").unwrap();
+        fs::write(folder.join(".env"), "SYNTHETIC=handoff:Night\nPROVIDER=handoff:Provider").unwrap();
         let args = format!("run --profile {name} -- powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\"", script.display());
         let ps = |script: &str| {
             std::process::Command::new(system_powershell()).env("TEST_NAME",&name).env("TEST_CLI",&cli)
@@ -3734,12 +3734,15 @@ mod tests {
         os::private_dir(&data).unwrap();
         let (store, settings, _) = crate::store::Locked::open_in(data.clone(), &name).unwrap().set_up(PASS).unwrap();
         let h = Handoff::open(store, settings, data.join("outbox"), fake(), Box::new(|| {})).unwrap();
+        h.lock().vault.add("Provider",None,None,&Secret::new(b"sk-ant-synthetic".to_vec()),Keep::Forever,now());
         h.lock().vault.add("Night",None,None,&Secret::new(b"dummy_overnight_value".to_vec()),Keep::Forever,now());
         let task = || Scheduled {task: format!("\\{name}"), folder: folder.display().to_string(), args: args.clone(),
             state:"Ready".into(), result:0, next:String::new(), last:String::new()};
         let p = task().plan().unwrap();
         h.manage_job(task(), &p.fingerprint,"approve").unwrap();
-        h.manage_job(task(), &p.fingerprint,"arm").unwrap();
+        let review = h.job_views(vec![task()]).pop().unwrap();
+        assert!(review.delivery.action.starts_with("arm-direct/"));
+        h.manage_job(task(), &p.fingerprint,&review.delivery.action).unwrap();
         {
             let core = h.lock();
             core.store.save_vault(&core.vault).unwrap();
@@ -3797,6 +3800,53 @@ mod tests {
         let bounded = Jobs::default();
         for _ in 0..1002 { bounded.record("test", "test", &[]) }
         assert_eq!(bounded.activity().0.len(), 1000);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn automation_direct_delivery_needs_separate_consent_and_preserves_server_policy() {
+        let me = app("Juno");
+        let h = &me.handoff;
+        let folder = me.data.join("Example");
+        fs::create_dir_all(&folder).unwrap();
+        let script = folder.join("job.ps1");
+        fs::write(&script,"exit 0").unwrap();
+        let mut lines = String::new();
+        for n in 0..6 {
+            let name = format!("Plain{n}");
+            h.lock().vault.add(&name,None,None,&Secret::new(b"dummy".to_vec()),Keep::Forever,now());
+            lines.push_str(&format!("KEY{n}=handoff:{name}\n"));
+        }
+        lines.push_str("ANTHROPIC_API_KEY=handoff:Provider\n");
+        fs::write(folder.join(".env"),lines).unwrap();
+        let id = h.lock().vault.add("Provider",None,None,&Secret::new(b"sk-ant-synthetic".to_vec()),Keep::Forever,now());
+        let task = || Scheduled {task:"Daily".into(), folder:folder.display().to_string(),
+            args:format!("run -- powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\"",script.display()),
+            state:"Running".into(),result:0,next:String::new(),last:String::new()};
+        let p = task().plan().unwrap();
+        let review = || h.job_views(vec![task()]).pop().unwrap();
+        h.manage_job(task(),&p.fingerprint,"approve").unwrap();
+        let view = review();
+        assert_eq!(view.keys.len(),7);
+        assert_eq!(view.delivery.direct_hosts["Provider"],["api.anthropic.com"]);
+        assert!(view.delivery.blocked.is_empty());
+        assert!(h.manage_job(task(),&p.fingerprint,"arm").is_err());
+        assert!(h.manage_job(task(),&p.fingerprint,"arm-direct/bad").is_err());
+        assert!(!h.jobs().armed());
+        h.manage_job(task(),&p.fingerprint,&view.delivery.action).unwrap();
+        assert!(review().overnight);
+        assert_eq!(review().delivery.direct_hosts,view.delivery.direct_hosts);
+        let mut saved = h.lock().store.overnight().unwrap().remove(0);
+        saved.direct_hosts.clear();
+        assert!(saved.load(&h.lock()).is_none());
+        h.set_hosts(&hex(&id),"custom.example.com").unwrap();
+        assert!(!h.jobs().armed());
+        assert!(h.manage_job(task(),&p.fingerprint,&view.delivery.action).is_err());
+        let blocked = review();
+        assert!(blocked.delivery.blocked[0].contains("Provider"));
+        assert!(blocked.delivery.action.is_empty());
+        h.set_keep(&hex(&id),Keep::Once).unwrap();
+        assert!(review().delivery.blocked[0].contains("temporary"));
     }
 
     #[cfg(windows)]
@@ -5527,8 +5577,11 @@ impl Overnight {
     // script and environment are independently checked again on every use.
     fn load(self, core: &Core) -> Option<Ticket> {
         if self.keys.is_empty() || self.keys.len() > 64 || self.folder.is_none() { return None }
+        let ids = self.keys.iter().map(|k| k.0).collect::<Vec<_>>();
+        let delivery = locked_delivery(core, &ids);
+        if !delivery.blocked.is_empty() || self.direct_hosts != delivery.direct_hosts { return None }
         let values = self.keys.iter().map(|(id, name)| {
-            if !eligible(core, *id) || core.vault.find(name) != Some(*id) ||
+            if core.vault.find(name) != Some(*id) ||
                 !core.approvals.iter().any(|a| a.background && a.command == Some(self.binding) &&
                     a.key == *id && a.program == self.program && a.folder == self.folder) { return None }
             core.vault.secret(*id)
@@ -5627,7 +5680,7 @@ pub(crate) struct JobView {
     result: i64,
     state: String,
     approved: bool,
-    eligible: bool,
+    delivery: Delivery,
     overnight: bool,
     fingerprint: String,
     problem: Option<String>,
@@ -5785,7 +5838,7 @@ impl Handoff {
             let mut v = JobView {
                 task: t.task.clone(), folder: t.folder.clone(), command: String::new(), keys: vec![], mapping: Mapping::new(),
                 previous: vec![], next: t.next.clone(), last: t.last.clone(), result: t.result,
-                state: t.state.clone(), approved: false, eligible: false, overnight: false,
+                state: t.state.clone(), approved: false, delivery: Delivery::default(), overnight: false,
                 fingerprint: String::new(), problem: None,
             };
             let plan = match t.plan() { Ok(p) => p, Err(e) => {v.problem = Some(e); return v} };
@@ -5801,8 +5854,11 @@ impl Handoff {
                 .filter(|name| !v.keys.contains(name)).collect();
             if let Some(ids) = ids {
                 v.approved = ids.iter().all(|id| core.approval(&plan.peer, plan.binding, *id).is_some_and(|a| a.background));
-                v.eligible = ids.iter().all(|id| eligible(&core, *id));
-            } else { v.problem = Some("A referenced key is missing from this vault.".into()); }
+                v.delivery = locked_delivery(&core, &ids);
+            } else {
+                let missing = v.keys.iter().filter(|k| core.vault.find(k).is_none()).cloned().collect::<Vec<_>>();
+                v.problem = Some(format!("Missing from this vault: {}. Check the job’s saved key names.", missing.join(", ")));
+            }
             v.overnight = core.jobs.tickets().iter().any(|t| t.scope.fingerprint == v.fingerprint);
             v
         }).collect()
@@ -5821,16 +5877,24 @@ impl Handoff {
                 core.allow(&p.peer, p.binding, &ids, true)?;
                 "Approved while unlocked"
             }
-            "arm" => {
-                if ids.iter().any(|id| !eligible(&core, *id) || !core.approval(&p.peer, p.binding, *id).is_some_and(|a| a.background)) {
-                    return Err("Review the job first. Locked runs require permanent keys without server restrictions.".into())
+            action if action == "arm" || action.starts_with("arm-direct/") => {
+                if ids.iter().any(|id| !core.approval(&p.peer, p.binding, *id).is_some_and(|a| a.background)) {
+                    return Err("Approve the current command and keys before enabling locked access.".into())
+                }
+                let delivery = locked_delivery(&core, &ids);
+                if !delivery.blocked.is_empty() { return Err(delivery.blocked.join(" ")) }
+                // A generic arm request never opts in to direct delivery. Both
+                // the reviewed IDs and recognized server lists must still match.
+                if action != delivery.action {
+                    return Err("Review how PowerShell receives these keys. Refresh the job and confirm again.".into())
                 }
                 if core.settings.remembered.is_some() { return Err("Choose Ask to unlock in Security first.".into()) }
-                let scope = Overnight { task: task.task.clone(), binding: p.binding, fingerprint: p.fingerprint,
+                let scope = Overnight { direct_hosts: delivery.direct_hosts, task: task.task.clone(), binding: p.binding, fingerprint: p.fingerprint,
                     program: p.peer.program.clone(), folder: p.peer.folder.clone(),
                     keys: ids.iter().copied().zip(p.names.iter().cloned()).collect() };
                 core.change_overnight(|s| s.task != task.task, Some(scope))?;
-                "Allowed while locked until revoked or changed"
+                if action == "arm" { "Allowed while locked until revoked or changed" }
+                else { "Approved direct PowerShell delivery while locked" }
             }
             "pause" | "revoke" | "old" => {
                 let previous = core.approvals.clone();
@@ -5887,8 +5951,47 @@ impl Handoff {
     }
 }
 
-fn eligible(core: &Core, id: [u8;16]) -> bool {
-    core.vault.items().iter().any(|i| i.id == id && i.keep == Keep::Forever && i.from.is_none() && i.team.is_none() && i.hosts.is_empty() && i.ca.is_none())
+#[derive(Default, Serialize)]
+struct Delivery {
+    blocked: Vec<String>,
+    direct_hosts: std::collections::BTreeMap<String, Vec<String>>,
+    action: String,
+}
+
+// Windows PowerShell has no placeholder hook. A recognized server can be
+// offered only for an explicit job-specific direct-delivery review. Never
+// change the vault's policies or apply this permission to a different job.
+fn locked_delivery(core: &Core, ids: &[[u8;16]]) -> Delivery {
+    use sha2::{Digest, Sha256};
+    let mut review = Delivery::default();
+    for id in ids {
+        let Some(key) = core.vault.items().iter().find(|i| i.id == *id) else {
+            review.blocked.push("A saved key is missing.".into());
+            continue;
+        };
+        let reason = if key.from.is_some() || key.sender.is_some() || key.team.is_some() {
+            Some("is shared. Locked runs require a personal key.")
+        } else if key.keep != Keep::Forever || key.expires_at.is_some() {
+            Some("is temporary. Only permanent keys can run while locked.")
+        } else if key.ca.is_some() {
+            Some("uses a private certificate. PowerShell cannot enforce that server check.")
+        } else if key.hosts.is_empty() {
+            None
+        } else if core.vault.secret(*id).is_some_and(|s| crate::placeholder::known_hosts(s.expose()) == key.hosts) {
+            review.direct_hosts.insert(key.label.clone(), key.hosts.clone());
+            None
+        } else {
+            Some("has a custom server rule. PowerShell cannot enforce that rule while locked.")
+        };
+        if let Some(reason) = reason { review.blocked.push(format!("{} {reason}", key.label)); }
+    }
+    review.action = if !review.blocked.is_empty() { String::new() }
+        else if review.direct_hosts.is_empty() { "arm".into() }
+        else {
+            let bytes = serde_json::to_vec(&(ids, &review.direct_hosts)).unwrap();
+            format!("arm-direct/{}", hex32(&Sha256::digest(bytes).into()))
+        };
+    review
 }
 
 impl Handoff {

@@ -118,6 +118,7 @@ fn now_ms() -> u64 {
 
 #[derive(Serialize)]
 struct GateView {
+    open_automations: bool,
     overnight: bool,
     /// setup (no passphrase yet), locked or open.
     state: &'static str,
@@ -140,6 +141,7 @@ fn gate(s: S, jobs: State<'_, Arc<core::Jobs>>, updates: State<'_, Arc<Updates>>
     let (state, migrating) = s.state();
     let recovery = s.recovery.lock().unwrap_or_else(|e| e.into_inner());
     GateView {
+        open_automations: std::env::args().skip(1).any(|arg| arg == "--automations"),
         overnight: jobs.armed(),
         state,
         migrating,
@@ -316,8 +318,9 @@ async fn automations(window: WebviewWindow, app: AppHandle, action: String, task
             return Ok(serde_json::json!({"rows":rows,"warning":warning,"active":jobs.active(),"saved":h.saved_jobs()}))
         }
         let row = tasks?.into_iter().find(|t| t.task == task).ok_or("Task no longer found. Refresh the list.")?;
-        if matches!(action.as_str(), "approve" | "arm") {
-            if action == "arm" && session.remembered() {
+        let arming = action == "arm" || action.starts_with("arm-direct/");
+        if action == "approve" || arming {
+            if arming && session.remembered() {
                 return Err("Turn off Remember in Security before allowing a locked run.".into())
             }
             let dir = store::profile_dir(&profile);
