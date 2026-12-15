@@ -307,7 +307,7 @@ async fn automations(window: WebviewWindow, app: AppHandle, action: String, task
     tauri::async_runtime::spawn_blocking(move || {
         let h = session.touch(now_ms())?;
         if action == "activity" { return Ok(serde_json::json!(jobs.activity())) }
-        if action == "stop" { jobs.stop(&task); return Ok(serde_json::Value::Null) }
+        if action == "stop" { h.stop_overnight(&task)?; return Ok(serde_json::Value::Null) }
         if action == "remove" { h.revoke_saved(&fingerprint)?; return Ok(serde_json::Value::Null) }
         let tasks = if profile == "default" { core::scheduled(None) } else { Err("Task discovery requires the default profile.".into()) };
         if action == "list" {
@@ -809,7 +809,6 @@ pub fn run() {
                     } else {
                         session.lock_if_idle(now)
                     };
-                    jobs.expire();
                     if locked { jobs.record("KeyHandoff", "Vault locked automatically", &[]); }
                     if locked || now.saturating_sub(expiry) >= EXPIRY_CHECK.as_millis() as u64 {
                         expiry = now;

@@ -27,6 +27,9 @@ const IDENTITY: &str = "identity.bin";
 const PENDING: &str = "pending.bin";
 const VAULT: &str = "vault.bin";
 const APPROVALS: &str = "approvals.bin";
+// Device-local consent, deliberately excluded from BACKED_UP. The normal
+// unlocked store seals it. No job key or alternate unlock method lives here.
+const OVERNIGHT: &str = "overnight-v1.bin";
 const TRIPWIRE: &str = "tripwire.bin";
 const CONTACTS: &str = "contacts.bin";
 const TEAMS: &str = "teams.bin";
@@ -88,6 +91,16 @@ pub struct Approval {
     /// older files, so their approvals still ask at every background run.
     #[serde(default)]
     pub background: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Overnight {
+    pub task: String,
+    pub fingerprint: String,
+    pub binding: [u8; 32],
+    pub program: PathBuf,
+    pub folder: Option<PathBuf>,
+    pub keys: Vec<([u8; 16], String)>,
 }
 
 /// What placeholders have caught: every run's stand-ins, so one found later
@@ -481,6 +494,18 @@ impl Store {
         self.write(VAULT, &vault.to_bytes())
     }
 
+    pub(crate) fn overnight(&self) -> Result<Vec<Overnight>, String> {
+        match self.read(OVERNIGHT)? {
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(|_| "Could not verify locked job permissions.".into()),
+            None => Ok(vec![]),
+        }
+    }
+
+    pub(crate) fn save_overnight(&self, permissions: &[Overnight]) -> Result<(), String> {
+        let json = serde_json::to_vec(permissions).map_err(|e| e.to_string())?;
+        self.write(OVERNIGHT, &json)
+    }
+
     pub fn approvals(&self) -> Result<Vec<Approval>, String> {
         match self.read(APPROVALS)? {
             Some(bytes) => serde_json::from_slice(&bytes).map_err(|_| "The allowed programs file is damaged.".to_string()),
@@ -662,6 +687,15 @@ mod tests {
         store.save_keyring(&keyring).unwrap();
         let payload = keyhandoff_seal::Payload { label: "Stripe".into(), note: String::new(), secret: Secret::new(b"sk-synthetic-sealed".to_vec()) };
         let sealed = keyhandoff_seal::seal(&Identity::generate(), &request, &payload, 2).unwrap();
+        let scope = Overnight {
+            task: "Synthetic recurring job".into(), fingerprint: "synthetic".into(),
+            binding: [42;32], program: "powershell.exe".into(), folder: Some(old_dir.clone()),
+            keys: vec![(kept, "Dialpad".into())],
+        };
+        store.save_overnight(&[scope]).unwrap();
+        assert_eq!(store.overnight().unwrap().len(), 1);
+        let bytes = fs::read(old_dir.join(OVERNIGHT)).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("Synthetic recurring job"));
         let backup = store.backup().unwrap();
 
         let entries = parse_backup(&backup).unwrap();
@@ -681,6 +715,7 @@ mod tests {
         assert_eq!(fs::read_dir(&new_dir).unwrap().count(), 0, "a refused restore writes nothing");
 
         let (restored, _) = Locked::open_in(new_dir.clone(), "t").unwrap().restore(&backup, &code, NEW).unwrap();
+        assert!(restored.overnight().unwrap().is_empty(), "locked access must not travel with a backup");
         assert_eq!(restored.identity().unwrap().public(), identity.public(), "same computer to contacts and teams");
         assert_eq!(restored.vault().unwrap().secret(kept).unwrap().expose(), b"sk-synthetic-backup");
         assert!(restored.keyring().unwrap().open(&sealed, 3).is_err(), "a key sealed to an old lock doesn't open");

@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::os::{self, Captured, Clip, Peer};
 use crate::folder;
 use crate::nearby::{self, Nearby, OnObject};
-use crate::store::{Alert, Approval, Contact, FolderTeam, Role, RunRecord, Settings, Store, Team, Tripwire};
+use crate::store::{Alert, Approval, Overnight, Contact, FolderTeam, Role, RunRecord, Settings, Store, Team, Tripwire};
 use rand_core::{OsRng, RngCore};
 use crate::vault::{Item, Keep, Vault};
 use zeroize::Zeroizing;
@@ -602,7 +602,7 @@ impl Handoff {
         let (label, secret) = core.kept(key_id)?;
         let team = core.teams.iter().find(|t| hex(&t.id) == team_id).ok_or("That team is no longer here.")?.clone();
         let (file, text) = core.seal_bundle(&team, &label, &secret)?;
-        core.jobs.invalidate(parse_id(key_id)?);
+        core.invalidate_job_key(parse_id(key_id)?)?;
         core.vault.set_team(parse_id(key_id)?, &team.name);
         core.store.save_vault(&core.vault)?;
         let used_up = core.used_up(&team.members);
@@ -885,7 +885,7 @@ impl Handoff {
         if !keys.contains(&id) {
             keys.push(id);
         }
-        core.jobs.invalidate(id);
+        core.invalidate_job_key(id)?;
         core.vault.set_team(id, &name);
         core.store.save_vault(&core.vault)?;
         core.write_team(index)?;
@@ -1049,7 +1049,7 @@ impl Handoff {
             return Err("There is no caught key to keep.".into());
         };
         let secret = Secret::new(secret.expose().to_vec());
-        core.jobs.invalidate(id);
+        core.invalidate_job_key(id)?;
         if !core.vault.replace(id, &secret) {
             return Err("That key is no longer here.".into());
         }
@@ -1322,6 +1322,7 @@ impl Handoff {
     /// Turn "Remember on this computer" on or off.
     pub fn remember(&self, on: bool) -> Result<(), String> {
         let mut core = self.lock();
+        if on { core.change_overnight(|_| false, None)?; }
         let Core { store, settings, .. } = &mut *core;
         store.remember(settings, on, None)
     }
@@ -1345,7 +1346,7 @@ impl Handoff {
     pub fn set_keep(&self, id: &str, keep: Keep) -> Result<(), String> {
         let mut core = self.lock();
         let id = parse_id(id)?;
-        core.jobs.invalidate(id);
+        core.invalidate_job_key(id)?;
         if !core.vault.set_keep(id, keep) {
             return Err("That key is no longer here.".into());
         }
@@ -1356,7 +1357,7 @@ impl Handoff {
     pub fn forget(&self, id: &str) -> Result<(), String> {
         let mut core = self.lock();
         let id = parse_id(id)?;
-        core.jobs.invalidate(id);
+        core.invalidate_job_key(id)?;
         let removed = core.vault.items().iter().find(|i| i.id == id).map(|i| i.label.clone());
         if core.vault.remove(id) {
             core.store.save_vault(&core.vault)?;
@@ -1419,7 +1420,7 @@ impl Handoff {
             .collect::<Result<Vec<_>, _>>()?;
         let mut core = self.lock();
         let ca = core.vault.items().iter().find(|i| i.id == id).ok_or("That key is no longer here.")?.ca.clone();
-        core.jobs.invalidate(id);
+        core.invalidate_job_key(id)?;
         core.vault.set_hosts(id, hosts, ca);
         core.store.save_vault(&core.vault)
     }
@@ -3728,15 +3729,31 @@ mod tests {
                 .env("TEST_ARGS",&args).env("TEST_DIR",&folder)
                 .args(["-NoProfile","-NonInteractive","-Command",script]).status().unwrap().success()
         };
-        let me = app("Isolated");
-        let jobs = me.handoff.jobs();
-        me.handoff.lock().vault.add("Night",None,None,&Secret::new(b"dummy_overnight_value".to_vec()),Keep::Forever,now());
+        const PASS: &str = "synthetic local overnight fixture";
+        let data = temp("overnight");
+        os::private_dir(&data).unwrap();
+        let (store, settings, _) = crate::store::Locked::open_in(data.clone(), &name).unwrap().set_up(PASS).unwrap();
+        let h = Handoff::open(store, settings, data.join("outbox"), fake(), Box::new(|| {})).unwrap();
+        h.lock().vault.add("Night",None,None,&Secret::new(b"dummy_overnight_value".to_vec()),Keep::Forever,now());
         let task = || Scheduled {task: format!("\\{name}"), folder: folder.display().to_string(), args: args.clone(),
             state:"Ready".into(), result:0, next:String::new(), last:String::new()};
         let p = task().plan().unwrap();
-        me.handoff.manage_job(task(), &p.fingerprint,"approve").unwrap();
-        me.handoff.manage_job(task(), &p.fingerprint,"arm").unwrap();
-        drop(me);
+        h.manage_job(task(), &p.fingerprint,"approve").unwrap();
+        h.manage_job(task(), &p.fingerprint,"arm").unwrap();
+        {
+            let core = h.lock();
+            core.store.save_vault(&core.vault).unwrap();
+        }
+        drop(h);
+        // A new process starts with no key access. An ordinary vault open
+        // reconstructs only the saved scope, then the vault drops again.
+        let jobs = Arc::new(Jobs::default());
+        assert!(!jobs.armed());
+        let (store, settings) = crate::store::Locked::open_in(data.clone(), &name).unwrap().unlock(PASS).unwrap();
+        let reopened = Handoff::open(store, settings, data.join("outbox"), fake(), Box::new(|| {})).unwrap();
+        reopened.attach_jobs(jobs.clone(), &data);
+        drop(reopened);
+        assert!(jobs.armed());
         let locked = jobs.clone();
         let (tx, rx) = mpsc::channel();
         os::listen_for_keys(&name,Arc::new(move |peer,stream| {
@@ -3784,7 +3801,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn automation_ticket_rechecks_task_script_mapping_keys_expiry_and_revocation() {
+    fn automation_ticket_rechecks_task_script_mapping_keys_restart_and_revocation() {
         let me = app("Juno");
         let h = &me.handoff;
         let folder = me.data.join("My Project");
@@ -3820,15 +3837,32 @@ mod tests {
         fs::write(folder.join(".env"), "JOB_VALUE=handoff:Different").unwrap();
         assert!(fetch().is_err());
         fs::write(folder.join(".env"), "JOB_VALUE=handoff:Example").unwrap();
-        jobs.tickets()[0].until = 0;
+        let permissions = me.data.join("overnight-v1.bin");
+        let original = fs::read(&permissions).unwrap();
+        let mut damaged = original.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        fs::write(&permissions, damaged).unwrap();
+        h.attach_jobs(jobs.clone(), &me.data);
+        assert!(fetch().is_err());
+        h.stop_overnight("Night").unwrap();
+        assert!(h.lock().store.overnight().unwrap().is_empty());
+        fs::write(&permissions, original).unwrap();
+        jobs.clear();
+        assert!(fetch().is_err());
+        h.attach_jobs(jobs.clone(), &me.data);
+        assert_eq!(fetch().unwrap().1[0].expose(), SYNTHETIC);
+        h.stop_overnight("Night").unwrap();
+        h.attach_jobs(jobs.clone(), &me.data);
         assert!(fetch().is_err());
         h.manage_job(task(), &p.fingerprint, "arm").unwrap();
         h.manage_job(task(), &p.fingerprint, "pause").unwrap();
+        h.attach_jobs(jobs.clone(), &me.data);
         assert!(fetch().is_err());
         assert!(!h.job_views(vec![task()])[0].approved);
         h.manage_job(task(), &p.fingerprint, "approve").unwrap();
         h.manage_job(task(), &p.fingerprint, "arm").unwrap();
         h.manage_job(task(), &p.fingerprint, "revoke").unwrap();
+        h.attach_jobs(jobs.clone(), &me.data);
         assert!(fetch().is_err());
         assert!(h.lock().approvals.is_empty());
     }
@@ -5425,7 +5459,7 @@ s.on('error', () => console.log('refused'));
 }
 
 // Activity is a bounded, authenticated snapshot. A log-only key and explicit
-// time-limited tickets may survive lock. Neither can open the vault.
+// in-memory tickets may survive lock. Neither can open the vault.
 type Mapping = std::collections::BTreeMap<String, String>;
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Event {
@@ -5485,42 +5519,71 @@ impl Journal {
 }
 
 struct Ticket {
-    task: String,
-    fingerprint: String,
-    binding: [u8; 32],
-    until: u64,
-    deadline: Instant,
-    keys: Vec<([u8; 16], String, Secret)>,
+    scope: Overnight,
+    values: Vec<Secret>,
 }
-impl Ticket {
-    fn valid(&self) -> bool { self.until > now() && self.deadline > Instant::now() }
+impl Overnight {
+    // Restore only after the normal vault unlock. The live scheduler, exact
+    // script and environment are independently checked again on every use.
+    fn load(self, core: &Core) -> Option<Ticket> {
+        if self.keys.is_empty() || self.keys.len() > 64 || self.folder.is_none() { return None }
+        let values = self.keys.iter().map(|(id, name)| {
+            if !eligible(core, *id) || core.vault.find(name) != Some(*id) ||
+                !core.approvals.iter().any(|a| a.background && a.command == Some(self.binding) &&
+                    a.key == *id && a.program == self.program && a.folder == self.folder) { return None }
+            core.vault.secret(*id)
+        }).collect::<Option<Vec<_>>>()?;
+        Some(Ticket { scope: self, values })
+    }
 }
+
+impl Core {
+    // Serialize changes under the core lock. Save before publishing the new
+    // snapshot, and never report a successful revocation if the write failed.
+    fn change_overnight(&self, keep: impl Fn(&Overnight) -> bool, add: Option<Overnight>) -> Result<(), String> {
+        let mut tickets = self.jobs.tickets();
+        let mut scopes = match self.store.overnight() {
+            Ok(scopes) => scopes,
+            Err(_) => {
+                // A damaged permission file must never prevent deleting or
+                // rotating a vault key. Drop all locked access before repair.
+                tickets.clear();
+                self.store.save_overnight(&[])?;
+                self.jobs.record("Automations", "Unreadable locked permissions reset · review jobs again", &[]);
+                Vec::new()
+            }
+        };
+        let before = scopes.len();
+        scopes.retain(&keep);
+        let next = if let Some(scope) = add {
+            let ticket = scope.clone().load(self).ok_or("The job or its permissions changed. Review it again.")?;
+            scopes.push(scope);
+            Some(ticket)
+        } else { None };
+        if next.is_some() || scopes.len() != before { self.store.save_overnight(&scopes)?; }
+        tickets.retain(|t| keep(&t.scope));
+        if let Some(ticket) = next { tickets.push(ticket); }
+        Ok(())
+    }
+    fn invalidate_job_key(&self, id: [u8;16]) -> Result<(), String> {
+        let before = self.jobs.active();
+        self.change_overnight(|scope| !scope.keys.iter().any(|(k,_)| *k == id), None)?;
+        let after = self.jobs.active();
+        for task in before.iter().filter(|task| !after.contains(task)) {
+            self.jobs.record(task, "Locked access stopped after key change", &[]);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Jobs {
     tickets: Mutex<Vec<Ticket>>,
     journal: Mutex<Journal>,
 }
 impl Jobs {
-    fn tickets(&self) -> MutexGuard<'_, Vec<Ticket>> {
-        self.expire();
-        self.tickets.lock().unwrap()
-    }
-    pub fn expire(&self) {
-        let mut tickets = self.tickets.lock().unwrap();
-        tickets.retain(|ticket| {
-            if ticket.valid() { return true }
-            self.record(&ticket.task, "Locked access expired", &[]);
-            false
-        });
-    }
+    fn tickets(&self) -> MutexGuard<'_, Vec<Ticket>> { self.tickets.lock().unwrap() }
     pub fn clear(&self) { self.tickets().clear(); }
-    fn invalidate(&self, id: [u8;16]) {
-        self.tickets().retain(|t| {
-            let changed = t.keys.iter().any(|(k, _, _)| *k == id);
-            if changed { self.record(&t.task, "Locked access stopped after key change", &[]); }
-            !changed
-        });
-    }
     pub fn record(&self, subject: &str, action: &str, keys: &[String]) {
         self.journal.lock().unwrap().push(Event {
             at: now(), subject: subject.chars().take(160).collect(), action: action.into(),
@@ -5534,9 +5597,9 @@ impl Jobs {
     pub fn task_label(&self, peer: &Peer) -> Option<String> {
         let binding = peer.binding();
         let tickets = self.tickets();
-        let mut matches = tickets.iter().filter(|t| t.binding == binding);
+        let mut matches = tickets.iter().filter(|t| t.scope.binding == binding);
         let first = matches.next()?;
-        matches.next().is_none().then(|| first.task.clone())
+        matches.next().is_none().then(|| first.scope.task.clone())
     }
     pub fn armed(&self) -> bool { !self.tickets().is_empty() }
 }
@@ -5565,7 +5628,7 @@ pub(crate) struct JobView {
     state: String,
     approved: bool,
     eligible: bool,
-    until: Option<u64>,
+    overnight: bool,
     fingerprint: String,
     problem: Option<String>,
 }
@@ -5682,11 +5745,24 @@ impl Handoff {
     pub(crate) fn attach_jobs(&self, jobs: Arc<Jobs>, dir: &Path) {
         let mut core = self.lock();
         jobs.journal.lock().unwrap().open(dir, &core.identity);
-        jobs.tickets().retain(|ticket| ticket.keys.iter().all(|(id, name, old)| {
-            eligible(&core, *id) && core.vault.find(name) == Some(*id) &&
-            core.vault.secret(*id).is_some_and(|s| s.expose() == old.expose()) &&
-            core.approvals.iter().any(|a| a.background && a.command == Some(ticket.binding) && a.key == *id)
-        }));
+        let mut tickets = jobs.tickets();
+        tickets.clear();
+        if core.settings.remembered.is_none() {
+            match core.store.overnight() {
+                Ok(scopes) => {
+                    for scope in scopes {
+                        let task = scope.task.clone();
+                        if let Some(ticket) = scope.load(&core) {
+                            tickets.push(ticket);
+                        } else {
+                            jobs.record(&task, "Locked access unavailable · review required", &[]);
+                        }
+                    }
+                }
+                Err(_) => jobs.record("Automations", "Saved locked permissions unreadable · access denied", &[]),
+            }
+        }
+        drop(tickets);
         core.jobs = jobs;
         core.jobs.record("KeyHandoff", "Vault opened", &[]);
     }
@@ -5709,7 +5785,7 @@ impl Handoff {
             let mut v = JobView {
                 task: t.task.clone(), folder: t.folder.clone(), command: String::new(), keys: vec![], mapping: Mapping::new(),
                 previous: vec![], next: t.next.clone(), last: t.last.clone(), result: t.result,
-                state: t.state.clone(), approved: false, eligible: false, until: None,
+                state: t.state.clone(), approved: false, eligible: false, overnight: false,
                 fingerprint: String::new(), problem: None,
             };
             let plan = match t.plan() { Ok(p) => p, Err(e) => {v.problem = Some(e); return v} };
@@ -5727,7 +5803,7 @@ impl Handoff {
                 v.approved = ids.iter().all(|id| core.approval(&plan.peer, plan.binding, *id).is_some_and(|a| a.background));
                 v.eligible = ids.iter().all(|id| eligible(&core, *id));
             } else { v.problem = Some("A referenced key is missing from this vault.".into()); }
-            v.until = core.jobs.tickets().iter().find(|t| t.fingerprint == v.fingerprint).map(|t| t.until);
+            v.overnight = core.jobs.tickets().iter().any(|t| t.scope.fingerprint == v.fingerprint);
             v
         }).collect()
     }
@@ -5749,15 +5825,12 @@ impl Handoff {
                 if ids.iter().any(|id| !eligible(&core, *id) || !core.approval(&p.peer, p.binding, *id).is_some_and(|a| a.background)) {
                     return Err("Review the job first. Locked runs require permanent keys without server restrictions.".into())
                 }
-                let keys = ids.iter().zip(&p.names).map(|(&id, name)| {
-                    Ok((id, name.clone(), core.vault.secret(id).ok_or("Key no longer available.")?))
-                }).collect::<Result<Vec<_>, String>>()?;
-                let mut tickets = core.jobs.tickets();
-                tickets.retain(|x| x.task != task.task);
-                const WEEK: u64 = 7 * 86400;
-                tickets.push(Ticket { task: task.task.clone(), binding: p.binding, fingerprint: p.fingerprint,
-                    until: now() + WEEK, deadline: Instant::now() + Duration::from_secs(WEEK), keys });
-                "Allowed while locked for 7 days"
+                if core.settings.remembered.is_some() { return Err("Choose Ask to unlock in Security first.".into()) }
+                let scope = Overnight { task: task.task.clone(), binding: p.binding, fingerprint: p.fingerprint,
+                    program: p.peer.program.clone(), folder: p.peer.folder.clone(),
+                    keys: ids.iter().copied().zip(p.names.iter().cloned()).collect() };
+                core.change_overnight(|s| s.task != task.task, Some(scope))?;
+                "Allowed while locked until revoked or changed"
             }
             "pause" | "revoke" | "old" => {
                 let previous = core.approvals.clone();
@@ -5765,7 +5838,7 @@ impl Handoff {
                     a.program == p.peer.program && (action != "old" || (a.background && !ids.contains(&a.key)));
                 event_keys = core.approvals.iter().filter(|a| affected(a)).filter_map(|a| core.vault.items().iter()
                     .find(|i| i.id == a.key).map(|i| i.label.clone())).collect();
-                core.jobs.tickets().retain(|t| t.binding != p.binding);
+                core.change_overnight(|s| s.binding != p.binding || s.program != p.peer.program || s.folder != p.peer.folder, None)?;
                 if action == "pause" {
                     for a in core.approvals.iter_mut().filter(|a| affected(a)) { a.background = false; }
                 } else {
@@ -5806,7 +5879,7 @@ impl Handoff {
         let binding = c.approvals.iter().find(|a| affected(a)).and_then(|a| a.command).ok_or("Approval no longer present.")?;
         let labels: Vec<_> = c.approvals.iter().filter(|a| affected(a)).filter_map(|a| c.vault.items().iter()
             .find(|i| i.id == a.key).map(|i| i.label.clone())).collect();
-        c.jobs.tickets().retain(|t| t.binding != binding);
+        c.change_overnight(|s| !c.approvals.iter().any(|a| affected(a) && s.binding == binding && s.program == a.program && s.folder == a.folder), None)?;
         c.approvals.retain(|a| !affected(a));
         if let Err(e) = c.prune_approvals() { c.approvals = old; return Err(e) }
         c.jobs.record("Saved permission", "Revoked background command approval", &labels);
@@ -5818,27 +5891,33 @@ fn eligible(core: &Core, id: [u8;16]) -> bool {
     core.vault.items().iter().any(|i| i.id == id && i.keep == Keep::Forever && i.from.is_none() && i.team.is_none() && i.hosts.is_empty() && i.ca.is_none())
 }
 
-impl Jobs {
-    pub(crate) fn stop(&self, task: &str) {
-        self.tickets().retain(|t| t.task != task);
-        self.record(task, "Stopped locked access", &[]);
+impl Handoff {
+    pub(crate) fn stop_overnight(&self, task: &str) -> Result<(), String> {
+        let c = self.lock();
+        c.change_overnight(|s| s.task != task, None)?;
+        c.jobs.record(task, "Stopped locked access", &[]);
+        Ok(())
     }
-    pub(crate) fn active(&self) -> Vec<(String,u64)> {
-        self.tickets().iter().map(|t| (t.task.clone(), t.until)).collect()
+}
+
+impl Jobs {
+    pub(crate) fn active(&self) -> Vec<String> {
+        self.tickets().iter().map(|t| t.scope.task.clone()).collect()
     }
     pub(crate) fn locked_values(&self, peer: &Peer, names: &[String], mapping: &Mapping, tasks: Vec<Scheduled>) -> Result<(String,Vec<Secret>),String> {
         let denied = "Locked. No matching active overnight approval.";
         if peer.agent.is_some() || peer.folder.is_none() || names.is_empty() { return Err(denied.into()) }
         let binding = peer.binding();
         for task in tasks.into_iter().filter(|t| t.state == "Running" && peer.folder.as_ref() == Some(&PathBuf::from(&t.folder))) {
-            if !self.tickets().iter().any(|x| x.task == task.task && x.binding == binding) { continue }
+            if !self.tickets().iter().any(|x| x.scope.task == task.task && x.scope.binding == binding) { continue }
             let Ok(p) = task.plan() else { continue };
             if p.binding != binding || peer.program != p.peer.program || peer.args != p.peer.args ||
                 p.names != names || &p.mapping != mapping { continue }
             let tickets = self.tickets();
-            let Some(ticket) = tickets.iter().find(|x| x.valid() && x.task == task.task && x.fingerprint == p.fingerprint &&
-                x.keys.iter().map(|k| &k.1).eq(names)) else { continue };
-            return Ok((task.task, ticket.keys.iter().map(|(_,_,s)| Secret::new(s.expose().to_vec())).collect()))
+            let Some(ticket) = tickets.iter().find(|x| x.scope.task == task.task && x.scope.fingerprint == p.fingerprint &&
+                x.scope.program == peer.program && x.scope.folder == peer.folder && x.scope.binding == binding &&
+                x.scope.keys.iter().map(|k| &k.1).eq(names)) else { continue };
+            return Ok((task.task, ticket.values.iter().map(|s| Secret::new(s.expose().to_vec())).collect()))
         }
         Err(denied.into())
     }

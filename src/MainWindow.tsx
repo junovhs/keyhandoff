@@ -1213,12 +1213,11 @@ function describe(k: KeyView): string {
 type JobRow = {
   task: string; folder: string; command: string; keys: string[]; mapping: Record<string,string>; previous: string[];
   next: string; last: string; result: number; state: string; approved: boolean;
-  eligible: boolean; until: number | null; fingerprint: string; problem: string | null;
+  eligible: boolean; overnight: boolean; fingerprint: string; problem: string | null;
 };
-type JobList = { rows: JobRow[]; warning: string | null; active: [string,number][]; saved: [string,string,string,string[]][] };
+type JobList = { rows: JobRow[]; warning: string | null; active: string[]; saved: [string,string,string,string[]][] };
 type JobEvent = { at: number; subject: string; action: string; keys: string[] };
 type JobChoice = { action: string; title: string; detail: string; row?: JobRow; task?: string; fingerprint?: string };
-const dateLabel = (time: number) => new Date(time * 1000).toLocaleString([], {month:"short",day:"numeric",hour:"numeric",minute:"2-digit"});
 const prettyTask = (name: string) => name.replace(/^\\/, "");
 function AutomationDialog({ remembered, onClose }: { remembered: boolean; onClose: () => void }) {
   const [activity, setActivity] = useState(false);
@@ -1256,7 +1255,7 @@ function AutomationDialog({ remembered, onClose }: { remembered: boolean; onClos
       if (password.current) password.current.value = "";
       await pending;
       setChoice(null);
-      setNotice(c.action === "arm" ? "Locked access is ready. Keep KeyHandoff running." : "Access updated. The Windows schedule hasn’t changed.");
+      setNotice(c.action === "arm" ? "Permission saved. You can lock the vault now." : "Access updated. The Windows schedule hasn’t changed.");
       await refresh(false);
     } catch (e) { setError(String(e)); setBusy(false); }
   }
@@ -1322,7 +1321,7 @@ function AutomationDialog({ remembered, onClose }: { remembered: boolean; onClos
           {list.rows.length === 0 && !list.warning && <><h3>No scheduled jobs found</h3><p>Windows tasks that start the installed KeyHandoff command directly appear here.</p></>}
           {list.rows.map(r => <section className="job-card" key={r.task}>
             <h3>{prettyTask(r.task)}</h3>
-            <strong className={r.approved ? "job-ok" : "job-warn"}>{r.until ? "Works while locked until " + dateLabel(r.until) : r.approved ? "Approved while unlocked" : "Needs review"}</strong>
+            <strong className={r.approved ? "job-ok" : "job-warn"}>{r.overnight ? "Approved while locked" : r.approved ? "Approved while unlocked" : "Needs review"}</strong>
             <p>{r.state === "Disabled" ? "Disabled in Windows" : r.state === "Running" ? "Running now" : r.next ? "Next run · " + r.next : "No next time reported"}</p>
             {r.last && <small>Windows last run · {r.last} · {r.result === 0 ? "Success" : "Result " + r.result}</small>}
             {r.problem && <p className="job-warn">{r.problem}</p>}
@@ -1332,15 +1331,15 @@ function AutomationDialog({ remembered, onClose }: { remembered: boolean; onClos
                 <button className="job-link" onClick={() => change({action:"old",row:r,title:"Remove earlier approvals",detail:"Remove access to " + r.previous.join(", ") + " for this exact command and stop its locked access."})}>Remove earlier approvals</button></>}
               <details><summary>Review command and folder</summary>{details(r)}</details>
               {!r.problem && !r.approved && <button className="btn primary" onClick={() => change({action:"approve",row:r,title:"Approve background access",detail:"Allow this exact command and these keys in this folder whenever the vault is open. This includes other matching launches. Nothing runs now."})}>Review and approve</button>}
-              {r.approved && !r.until && (remembered ? <p>To lock the vault between runs, open Settings → Security, select Ask to unlock and save. Then return here.</p> : r.eligible ?
-                <button className="btn primary" onClick={() => change({action:"arm",row:r,title:"Allow for 7 days",detail:"Only these keys stay available in memory while the vault is locked. The job must run through Windows Task Scheduler. You can stop access here at any time. Stay signed in and keep KeyHandoff open. Quitting ends access early."})}>Allow while locked</button> :
+              {r.approved && !r.overnight && (remembered ? <p>To lock the vault between runs, open Settings → Security, select Ask to unlock and save. Then return here.</p> : r.eligible ?
+                <button className="btn primary" onClick={() => change({action:"arm",row:r,title:"Allow until revoked",detail:"Only these keys stay in memory for this scheduled job while the vault is locked. This permission has no time limit. After a restart, unlock KeyHandoff once. You can lock it again immediately. Changes to the job or keys can require a new review."})}>Allow while locked</button> :
                 <p>Locked access requires your own permanent keys without server restrictions.</p>)}
               {r.approved && <button className="job-link" onClick={() => change({action:"pause",row:r,title:"Pause background access",detail:"Stop automatic access for all keys for this command. Personal approvals stay in place. Windows may still try to run it."})}>Pause</button>}
               {r.approved && <button className="job-link" onClick={() => change({action:"revoke",row:r,title:"Revoke command access",detail:"Remove all saved personal and scheduled approvals for this command in this folder. This does not stop a run already in progress."})}>Revoke access</button>}
             </>}
           </section>)}
-          {list.active.map(([task,until]) => <section key={task} className="job-card">
-            <strong>{prettyTask(task)}</strong><p>Locked access expires {dateLabel(until)} or when you quit. Changed jobs must be reviewed again.</p>
+          {list.active.map(task => <section key={task} className="job-card">
+            <strong>{prettyTask(task)}</strong><p>{list.rows.some(r => r.task === task && r.overnight) ? "No renewal needed. After a restart, unlock once to resume." : "Saved permission for an earlier or unavailable job. Only an exact match can use it."}</p>
             <button className="btn secondary" onClick={() => change({task,action:"stop",title:"Stop locked access",detail:"The job can still run when the vault is open."})}>Stop locked access</button>
           </section>)}
           {list.saved.length > 0 && <details><summary>All saved background approvals ({list.saved.length})</summary>
@@ -1349,7 +1348,7 @@ function AutomationDialog({ remembered, onClose }: { remembered: boolean; onClos
               <strong>{names.join(", ")}</strong><p>{program}<br/>{folder}</p><small>Command {id.slice(0,12)}</small>
               <button className="btn secondary" onClick={() => change({action:"remove",fingerprint:id,title:"Remove saved approval",task:program,detail:folder+" · "+names.join(", ")+" · "+id.slice(0,12)+". Removes personal and background access for these saved grants."})}>Remove approval</button>
             </section>)}</details>}
-          <p>Keep Windows signed in and KeyHandoff running. Locked access ends when you quit. Revoking access won’t stop an existing process.</p>
+          <p>Stay signed in and keep KeyHandoff running. After a restart, unlock once before the next job. Stopping access won’t stop a running program.</p>
         </>}
       </div>
     </div>
