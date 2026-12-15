@@ -10,6 +10,7 @@ export const HISTORY: Release[] = [
     date: "2026-12-15",
     title: "Automations and Activity",
     notes: [
+      "Allow while locked stays visible for approved jobs. See which key needs attention and review direct PowerShell access without clearing server settings.",
       "Open Automations to review supported Windows tasks, see their next run and pause or revoke access. Nothing runs during review.",
       "Choose Allow while locked and confirm Allow until revoked once. Older seven-day approvals stay temporary.",
       "After restarting, unlock KeyHandoff once before the next run. You can lock it again immediately. Keep the app running.",

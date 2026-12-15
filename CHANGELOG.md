@@ -6,6 +6,17 @@ creates a draft once both are on `main`.
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-15
+
+- **Find Allow while locked.** Approved Windows jobs now keep this control
+  visible during setup. Open Security directly if needed. When a key blocks
+  setup, the job explains which key and why.
+- **Review real key delivery.** For recognized provider keys, PowerShell
+  needs separate confirmation because it receives the actual values and
+  can use them outside the listed servers. This applies to the exact job.
+  Existing grants and server settings stay unchanged. Temporary and shared
+  keys, custom host lists and private certificates remain blocked.
+
 ## [0.4.1] - 2026-12-15
 
 - **No weekly renewal for unchanged jobs.** In Automations, choose
