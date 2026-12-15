@@ -40,6 +40,7 @@ const PREFIX: &str = "handoff:";
 
 #[derive(Deserialize)]
 struct Ask {
+    review_background: Option<Vec<String>>,
     #[serde(default)]
     names: Vec<String>,
     /// From `keyhandoff run`: the program, resolved to a full path, and its arguments.
@@ -76,6 +77,7 @@ struct SwapAsk {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Reply<'a> {
+    Reviewed { reviewed: bool },
     Values {
         values: BTreeMap<&'a str, &'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -97,6 +99,18 @@ pub fn serve(handoff: &Handoff, peer: &Peer, mut stream: Box<dyn KeyStream>) {
             Ok(()) => Zeroizing::new(b"ok\n".to_vec()),
             Err(error) => Zeroizing::new(format!("no {error}\n").into_bytes()),
         },
+        Some(Ask { review_background: Some(names), run: Some(argv), .. }) if !names.is_empty() && names.len() <= MAX_NAMES => {
+            let result = running(peer, argv).and_then(|mut job| {
+                if job.pid != 0 {
+                    job.agent = crate::os::agent(job.pid);
+                }
+                handoff.review_background(&job, &names)
+            });
+            match result {
+                Ok(()) => reply(&Reply::Reviewed { reviewed: true }),
+                Err(error) => reply(&Reply::Error { error }),
+            }
+        }
         Some(ask) if !ask.names.is_empty() && ask.names.len() <= MAX_NAMES => answer(handoff, peer, ask.names, ask.run, ask.placeholders, &mut run),
         _ => reply(&Reply::Error { error: "KeyHandoff couldn't read the request.".into() }),
     };
@@ -302,7 +316,7 @@ fn is_own_executable(program: &std::path::Path) -> bool {
 fn reply(reply: &Reply) -> Zeroizing<Vec<u8>> {
     let values = match reply {
         Reply::Values { values, .. } => values.iter().map(|(k, v)| 6 * (k.len() + v.len()) + 8).sum(),
-        Reply::Error { .. } => 0,
+        Reply::Error { .. } | Reply::Reviewed { .. } => 0,
     };
     let mut out = Zeroizing::new(Vec::with_capacity(values + 1024));
     serde_json::to_writer(&mut *out, reply).expect("a reply serializes");

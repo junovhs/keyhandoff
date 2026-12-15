@@ -156,6 +156,7 @@ pub struct SessionGrantView {
 
 /// A program waiting for Allow.
 struct ProgramAsk {
+    review_background: bool,
     id: u64,
     peer: Peer,
     keys: Vec<[u8; 16]>,
@@ -290,6 +291,7 @@ pub struct SafeView {
 /// A program asking for kept keys, waiting for Allow.
 #[derive(Serialize, Debug, Clone, PartialEq)]
 pub struct ProgramView {
+    pub review_background: bool,
     pub id: u64,
     pub unattended: Option<&'static str>,
     /// A background request whose keys a person already allowed for this
@@ -1455,6 +1457,53 @@ impl Handoff {
         self.give_scoped(peer, names, session, placeholders, unattended)
     }
 
+    /// Review never enters the release path, even for an already approved job.
+    pub fn review_background(&self, peer: &Peer, names: &[String]) -> Result<(), String> {
+        if let Some(agent) = &peer.agent {
+            return Err(format!("KeyHandoff identified {agent} as the requester. An agent terminal cannot set up background access."));
+        }
+        if self.unattended_origin(peer).is_some() || peer.folder.is_none() || peer.command.is_none() || names.is_empty() {
+            return Err("Background setup requires an interactive terminal, a visible folder and a command with keys.".into());
+        }
+        let binding = peer.binding();
+        let (id, keys, answer) = {
+            let mut core = self.lock();
+            let _ = core.tick();
+            if core.program.is_some() {
+                return Err("KeyHandoff is asking about another program. Try again in a moment.".into());
+            }
+            let keys = names.iter().map(|n| core.vault.find(n).ok_or_else(|| format!("No kept key is named {n}.")))
+                .collect::<Result<Vec<_>, _>>()?;
+            let (reply, answer) = mpsc::channel();
+            core.asks += 1;
+            let id = core.asks;
+            core.program = Some(ProgramAsk {
+                id, peer: peer.clone(), keys: keys.clone(), session: None, unattended: None,
+                extends: false, review_background: true, reply,
+            });
+            (id, keys, answer)
+        };
+        (self.notify)();
+        let approved = answer.recv_timeout(PROGRAM_TIMEOUT) == Ok(Answer::AlwaysBackground);
+        let unchanged = approved && peer.binding() == binding;
+        let result = {
+            let mut core = self.lock();
+            if core.program.as_ref().is_some_and(|a| a.id == id) {
+                core.program = None;
+            }
+            let _ = core.tick();
+            if !approved {
+                Err("Background access was not approved.".into())
+            } else if !unchanged || names.iter().zip(&keys).any(|(n, k)| core.vault.find(n) != Some(*k)) {
+                Err("The command or keys changed. Review the job again.".into())
+            } else {
+                core.allow(peer, binding, &keys, true)
+            }
+        };
+        (self.notify)();
+        result
+    }
+
     fn unattended_origin(&self, peer: &Peer) -> Option<&'static str> {
         #[cfg(test)]
         if self.interactive_fixture.load(Ordering::Relaxed) {
@@ -1495,7 +1544,7 @@ impl Handoff {
             // A background prompt never creates a lasting approval; it can only
             // extend ones a person's prompt made for this exact command.
             let extends = unattended.is_some() && peer.agent.is_none() && new.iter().all(|&k| core.approval(peer, binding, k).is_some());
-            core.program = Some(ProgramAsk { id, peer: peer.clone(), keys: new.clone(), session: session.clone(), unattended, extends, reply });
+            core.program = Some(ProgramAsk { review_background: false, id, peer: peer.clone(), keys: new.clone(), session: session.clone(), unattended, extends, reply });
             (ids, new, id, answer)
         };
         (self.notify)();
@@ -1619,6 +1668,9 @@ impl Handoff {
     pub fn answer_request(&self, id: u64, answer: Answer) -> Result<(), String> {
         let mut core = self.lock();
         let ask = core.program.as_ref().filter(|ask| ask.id == id).ok_or("This request has ended.")?;
+        if ask.review_background && !matches!(answer, Answer::Deny | Answer::AlwaysBackground) {
+            return Err("Choose whether to allow background access.".into());
+        }
         if ask.unattended.is_some() && !matches!(answer, Answer::Once | Answer::Deny) && !(ask.extends && answer == Answer::AlwaysBackground) {
             return Err("A background request can only be allowed once, unless you already allowed this exact command yourself.".into());
         }
@@ -2016,13 +2068,18 @@ impl Core {
     /// Save Always for `keys`, from a person's prompt; `background` lets the
     /// same command use it when it runs in the background.
     fn allow(&mut self, peer: &Peer, binding: [u8; 32], keys: &[[u8; 16]], background: bool) -> Result<(), String> {
+        let previous = self.approvals.clone();
         for &key in keys {
             match self.approvals.iter_mut().find(|a| a.key == key && a.program == peer.program && a.folder == peer.folder && a.command == Some(binding)) {
                 Some(a) => a.background |= background,
                 None => self.approvals.push(Approval { program: peer.program.clone(), folder: peer.folder.clone(), key, command: Some(binding), background }),
             }
         }
-        self.prune_approvals()
+        if let Err(error) = self.prune_approvals() {
+            self.approvals = previous;
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// From a background prompt: let approvals a person's prompt already made
@@ -2234,6 +2291,7 @@ impl Core {
         let labels = ask.keys.iter().filter_map(|id| self.vault.items().iter().find(|i| i.id == *id)).map(|i| i.label.clone());
         ProgramView {
             id: ask.id,
+            review_background: ask.review_background,
             unattended: ask.unattended,
             extends: ask.extends,
             session_image: ask.session.as_ref().map(|s| s.process.image.display().to_string()),
@@ -3247,6 +3305,7 @@ mod tests {
         let person = peer("/usr/bin/node", "/home/juno/financeboy");
         let agent = Peer { agent: Some("Claude Code".into()), ..person.clone() };
 
+        assert!(h.review_background(&agent, &["Plaid".into()]).unwrap_err().contains("Claude Code"));
         // At its own prompt, Always and Always-in-the-background save nothing.
         for answer in [Answer::Always, Answer::AlwaysBackground] {
             let pending = ask_from(&h, &agent, "Plaid", None);
@@ -3628,6 +3687,57 @@ mod tests {
     /// runs without asking, and an edited script asks again. On Windows the
     /// key goes in the program's environment (no TLS hook there yet), so this
     /// is the whole check there.
+    #[test]
+    fn background_review_saves_current_keys_without_starting_the_job() {
+        use crate::run::tests::{finished, start};
+        let me = app("Juno");
+        let h = me.handoff.clone();
+        let profile = format!("test-{}", OsRng.next_u32());
+        let served = h.clone();
+        // Model a personal terminal even when the test suite runs under an agent.
+        os::listen_for_keys(&profile, Arc::new(move |peer, stream| {
+            let person = Peer { pid: 0, agent: None, ..peer.clone() };
+            crate::pointer::serve(&served, &person, stream)
+        })).unwrap();
+        let project = me.data.join("job");
+        fs::create_dir_all(&project).unwrap();
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let args = ["--review-background", "--", python, "report.py"];
+        fs::write(project.join("report.py"), "open('started', 'w').close()").unwrap();
+        let empty = start(&project, &profile, &args, None);
+        assert_ne!(finished(&empty).1, 0);
+        assert!(!project.join("started").exists());
+        for (index, name) in ["Old", "New"].iter().enumerate() {
+            h.lock().vault.add(name, None, None, &Secret::new(KEY.to_vec()), Keep::Forever, now());
+            fs::write(project.join(".env"), format!("REPORT_TOKEN=handoff:{name}\n")).unwrap();
+            let out = start(&project, &profile, &args, None);
+            let shown = asked(&h);
+            assert!(shown.review_background);
+            assert_eq!(shown.keys, [*name]);
+            assert!(h.answer_request(shown.id, Answer::Once).is_err());
+            h.answer_request(shown.id, Answer::AlwaysBackground).unwrap();
+            let (text, code) = finished(&out);
+            assert_eq!(code, 0, "{text}");
+            assert!(!project.join("started").exists());
+            let core = h.lock();
+            assert_eq!(core.approvals.len(), index + 1);
+            assert!(core.approvals.iter().all(|a| a.background));
+        }
+        let out = start(&project, &profile, &args, None);
+        answer_when_asked(&h, Answer::Deny);
+        assert_ne!(finished(&out).1, 0);
+        assert!(!project.join("started").exists());
+
+        let out = start(&project, &profile, &args, None);
+        let shown = asked(&h);
+        fs::write(project.join("report.py"), "print('edited during review')").unwrap();
+        h.answer_request(shown.id, Answer::AlwaysBackground).unwrap();
+        let (text, code) = finished(&out);
+        assert_ne!(code, 0, "{text}");
+        assert!(text.contains("changed"), "{text}");
+        assert_eq!(h.lock().approvals.len(), 2);
+    }
+
     #[test]
     fn keyhandoff_run_gives_an_approved_command_its_key_and_hides_it() {
         use crate::run::tests::{finished, start};

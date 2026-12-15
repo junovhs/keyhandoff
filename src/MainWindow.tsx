@@ -626,11 +626,12 @@ function AcceptSheet({ item, run }: { item: KeyView; run: Run }) {
  * A program asks for kept keys, through a `handoff:` pointer or `keyhandoff run`.
  * The launch origin determines which approvals the sheet offers.
  */
-function ProgramSheet({ program, run }: { program: ProgramView; run: Run }) {
+function ProgramSheet({ program, run }: { program: ProgramView & { review_background?: boolean }; run: Run }) {
   const sheet = useRef<HTMLDivElement>(null);
   useEffect(() => void enter(sheet.current, "rise", 360), [program.path, program.folder, program.command]);
   const one = program.keys.length === 1;
   const agent = program.agent;
+  const review = program.review_background;
   const [background, setBackground] = useState(false);
   useEffect(() => setBackground(false), [program.id]);
   return (
@@ -638,7 +639,7 @@ function ProgramSheet({ program, run }: { program: ProgramView; run: Run }) {
       <div className="head">
         <Glyph base="window" mark="key" />
         <div>
-          <span className="lede">{agent ? `${agent} wants` : "A program wants"} {one ? "a key" : `${program.keys.length} keys`}</span>
+          <span className="lede">{review ? "Review background access for" : agent ? `${agent} wants` : "A program wants"} {one ? "a key" : `${program.keys.length} keys`}</span>
           <h2 className="display md">{program.name}</h2>
         </div>
       </div>
@@ -657,19 +658,21 @@ function ProgramSheet({ program, run }: { program: ProgramView; run: Run }) {
         </div>
       </div>
       <p className="help">
-        {program.unattended ? (
+        {review ? (
+          "Nothing runs now. This command can use these keys in this folder whenever KeyHandoff is unlocked, including scheduled runs. It may receive the actual values. A changed script asks again."
+        ) : program.unattended ? (
           program.extends
             ? `Started by ${program.unattended}. You allowed this exact command in this folder yourself. Let it run in the background from now on? A changed script asks again.`
-            : `Started by ${program.unattended}. Approval covers this request only. To let it run on its own, run this exact command once yourself in this folder and choose Always allow, also in the background.`
+            : `Started by ${program.unattended}. Approval covers this request only. To let it run on its own, open a standalone terminal in this folder and add --review-background after keyhandoff run to review it without running it.`
         ) : agent ? (
           <><Bot size={13} strokeWidth={2} aria-hidden className="inline-ico" /> {program.session
             ? program.session + ". Allow any command from this session to use the listed keys in this folder for 30 minutes."
-            : agent + " started this command. KeyHandoff could not verify a dedicated session. Approval covers this request only."}</>
+            : agent + " has no verified dedicated session. Approval covers this request only."} Agent terminals cannot save background access, even when you type the command.</>
         ) : (
           "Always covers this exact command in this folder. A changed script asks again."
         )}
       </p>
-      {!agent && !program.unattended && (
+      {!review && !agent && !program.unattended && (
         <label className="help bg-check">
           <input type="checkbox" checked={background} onChange={(e) => setBackground(e.target.checked)} />{" "}
           With Always, also when it runs in the background (a timer, cron, a service)
@@ -684,15 +687,15 @@ function ProgramSheet({ program, run }: { program: ProgramView; run: Run }) {
       <span className="grow-space" />
       <div className="btn-row">
         <button className="btn secondary" onClick={() => void run(api.answer(program.id, "deny"))}>Deny</button>
-        <button className="btn secondary" onClick={() => void run(api.answer(program.id, "once"))}>Allow once</button>
+        {!review && <button className="btn secondary" onClick={() => void run(api.answer(program.id, "once"))}>Allow once</button>}
         {program.session && (
           <button className="btn primary grow" onClick={() => void run(api.answer(program.id, "session"))}>Allow for 30 minutes</button>
         )}
-        {!agent && !program.unattended && (
+        {!review && !agent && !program.unattended && (
           <button className="btn primary grow" onClick={() => void run(api.answer(program.id, background ? "always-background" : "always"))}>Always allow</button>
         )}
-        {!agent && program.unattended && program.extends && (
-          <button className="btn primary grow" onClick={() => void run(api.answer(program.id, "always-background"))}>Allow in the background</button>
+        {!agent && (review || (program.unattended && program.extends)) && (
+          <button className="btn primary grow" onClick={() => void run(api.answer(program.id, "always-background"))}>{review ? "Always allow in the background" : "Allow in the background"}</button>
         )}
       </div>
     </div>

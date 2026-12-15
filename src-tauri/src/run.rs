@@ -28,13 +28,14 @@ use zeroize::Zeroizing;
 use crate::mask::Masker;
 
 const PREFIX: &str = "handoff:";
-const USAGE: &str = "Usage: keyhandoff run [--profile NAME] [--env FILE] -- COMMAND [ARGS...]";
+const USAGE: &str = "Usage: keyhandoff run [--review-background] [--profile NAME] [--env FILE] -- COMMAND [ARGS...]";
 
 /// Where a run's output goes; tests capture it.
 pub type Out = Box<dyn Write + Send>;
 
 #[derive(Debug, PartialEq, Eq)]
 struct Options {
+    review: bool,
     profile: String,
     env_file: PathBuf,
     command: Vec<String>,
@@ -42,6 +43,8 @@ struct Options {
 
 #[derive(Deserialize)]
 struct Reply {
+    #[serde(default)]
+    reviewed: bool,
     #[serde(default)]
     values: BTreeMap<String, String>,
     /// The token the TLS hook asks with, when a value is a placeholder.
@@ -68,6 +71,7 @@ pub fn main(args: &[String]) -> i32 {
 
 fn options(args: &[String]) -> Result<Options, String> {
     let mut options = Options {
+        review: false,
         profile: std::env::var("KEYHANDOFF_PROFILE").unwrap_or_else(|_| "default".into()),
         env_file: ".env".into(),
         command: Vec::new(),
@@ -75,6 +79,7 @@ fn options(args: &[String]) -> Result<Options, String> {
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--review-background" => options.review = true,
             "--profile" => options.profile = args.next().ok_or(USAGE)?.clone(),
             "--env" => options.env_file = args.next().ok_or(USAGE)?.into(),
             "--" => break,
@@ -94,13 +99,16 @@ fn options(args: &[String]) -> Result<Options, String> {
 
 /// Ask for the keys, start the command with them and mask its output.
 /// `quiet_signals`: leave Ctrl+C to the program, as a terminal run should.
-fn run(options: &Options, out: Out, err: Out, quiet_signals: bool) -> Result<i32, String> {
+fn run(options: &Options, mut out: Out, err: Out, quiet_signals: bool) -> Result<i32, String> {
     let program = find_program(&options.command[0]).ok_or_else(|| format!("{} isn't a program KeyHandoff can find.", options.command[0]))?;
     let pointers = pointers(&options.env_file);
     let mut env: Vec<(String, Zeroizing<String>)> = Vec::new();
     let mut keys: Vec<(String, Zeroizing<String>)> = Vec::new();
     // Held open while the program runs: closing it ends the run.
     let mut _run = None;
+    if options.review && pointers.is_empty() {
+        return Err("No handoff pointers found. Check the folder and environment file. Nothing ran.".into());
+    }
     if !pointers.is_empty() {
         let mut names: Vec<&str> = pointers.values().map(String::as_str).collect();
         names.sort();
@@ -110,7 +118,14 @@ fn run(options: &Options, out: Out, err: Out, quiet_signals: bool) -> Result<i32
         let placeholders = crate::os::hooked(&program);
         #[cfg(test)]
         let placeholders = placeholders || std::env::var_os("KEYHANDOFF_TEST_PROXY_PORT").is_some();
-        let (mut reply, conn) = ask(&options.profile, &names, &argv, placeholders)?;
+        let (mut reply, conn) = ask(&options.profile, &names, &argv, placeholders, options.review)?;
+        if options.review {
+            if !reply.reviewed || !reply.values.is_empty() || reply.hook.is_some() {
+                return Err("Background approval was not confirmed. Update the KeyHandoff desktop app and try again.".into());
+            }
+            writeln!(out, "Background access saved. Nothing ran. Keep KeyHandoff open and unlocked for the job.").map_err(|e| e.to_string())?;
+            return Ok(0);
+        }
         for (var, name) in &pointers {
             let value = reply.values.get(name).ok_or_else(|| format!("KeyHandoff didn't send {name}."))?;
             env.push((var.clone(), Zeroizing::new(value.clone())));
@@ -169,9 +184,15 @@ fn pump(mut from: impl Read + Send + 'static, mut to: Out, mut masker: Masker) -
 /// Ask the running app for `names`, naming the command that will get them.
 /// Returns the reply and the connection, which a run with placeholders holds.
 /// `placeholders`: the program can take placeholders, because the hook for it is loaded.
-fn ask(profile: &str, names: &[&str], argv: &[String], placeholders: bool) -> Result<(Reply, Box<dyn crate::os::KeyStream>), String> {
+fn ask(profile: &str, names: &[&str], argv: &[String], placeholders: bool, review: bool) -> Result<(Reply, Box<dyn crate::os::KeyStream>), String> {
     let mut conn = crate::os::connect_keys(profile).map_err(|_| "KeyHandoff isn't running. Open it and try again.".to_string())?;
-    let mut message = serde_json::to_vec(&serde_json::json!({ "names": names, "run": argv, "placeholders": placeholders })).map_err(|e| e.to_string())?;
+    // Older servers reject a request without "names" instead of releasing keys.
+    let request = if review {
+        serde_json::json!({ "review_background": names, "run": argv })
+    } else {
+        serde_json::json!({ "names": names, "run": argv, "placeholders": placeholders })
+    };
+    let mut message = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
     message.push(b'\n');
     conn.write_all(&message).map_err(|e| e.to_string())?;
     let mut line = Zeroizing::new(String::new());
@@ -339,7 +360,7 @@ pub(crate) mod tests {
         let spec: Vec<String> = serde_json::from_str(&spec).unwrap();
         let (profile, out_path, command) = (&spec[0], PathBuf::from(&spec[1]), spec[2..].to_vec());
         let out = Capture::default();
-        let options = Options { profile: profile.clone(), env_file: ".env".into(), command };
+        let options = Options { profile: profile.clone(), ..options(&command).unwrap() };
         let code = match run(&options, Box::new(out.clone()), Box::new(out.clone()), false) {
             Ok(code) => code,
             Err(error) => {
