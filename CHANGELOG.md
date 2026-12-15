@@ -6,16 +6,24 @@ publishes it once both are on `main`.
 
 ## [Unreleased]
 
-- **Background jobs run unattended.** A command started by a systemd timer or
-  service, cron, at, Task Scheduler or launchd can use an approval you marked
-  for background runs. Run its command once yourself and tick **also in the
-  background** with **Always allow**. If you already allowed it, its next
-  background run offers **Allow in the background**. A background prompt still
-  can't create a lasting approval; a command an AI agent started never gets
-  one; an edited script, other arguments, another folder or another key asks
-  again.
-- `systemd-run --user` services count as background requests even with
-  `--pty`, so an agent can't use one to look like a person at a terminal.
+## [0.3.2] - 2026-12-15
+
+- **Review a scheduled job without running it.** In a standalone terminal,
+  add `--review-background` after `keyhandoff run` to see the command,
+  folder and current keys. Choose **Always allow in the background** to
+  approve future runs. Review sends no keys to the program. Leave the
+  scheduled command unchanged.
+- **Run approved jobs unattended.** Task Scheduler, cron, systemd and launchd
+  can use the approval while KeyHandoff is open and unlocked. A changed
+  script, command, folder or new key needs approval. Switching keys leaves
+  the old approval in place until you remove it.
+- **Clearer agent prompts.** Terminals inside agent apps may count as agent
+  requests even when you type the command. Windows now distinguishes
+  desktop Codex from a scheduled job. Agents cannot save lasting access.
+- An explicit key pointer in the process environment now takes precedence
+  over the project’s .env file in the runner and both loaders.
+- On Linux, the TLS hook rejects incomplete policy replies. Temporary
+  systemd services with a terminal still count as background jobs.
 
 ## [0.3.1] - 2026-11-22
 

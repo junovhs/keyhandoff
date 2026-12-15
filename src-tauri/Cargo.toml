@@ -1,6 +1,6 @@
 [package]
 name = "keyhandoff"
-version = "0.3.1"
+version = "0.3.2"
 description = "Hand off and use secrets without anyone seeing them"
 edition = "2021"
 license = "Apache-2.0"
