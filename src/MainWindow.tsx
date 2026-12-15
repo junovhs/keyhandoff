@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Glyph, Icon, Logo, MakerMark, VaultMark, useDragOut } from "./art";
@@ -32,7 +33,7 @@ import { ArrowUpRight, Bot, Check, ChevronDown, Copy, Download, FileInput, Folde
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 export function MainWindow() {
-  const gate = useGate();
+  const gate = useGate() as ReturnType<typeof useGate> & ({ overnight?: boolean } | null);
   const open = gate?.state === "open" && !gate.recovery;
   const view = useView(open);
   const stage = useRef<HTMLDivElement>(null);
@@ -83,6 +84,8 @@ export function MainWindow() {
   // Send a key: open at the person-or-team list, or straight at someone's keys.
   const [sending, setSending] = useState<To | "pick" | null>(null);
   const [settings, setSettings] = useState(false);
+  const [automations, setAutomations] = useState(false);
+  useEffect(() => { if (!open || view?.program) setAutomations(false); }, [open, view?.program]);
   const [history, setHistory] = useState(false);
   const [security, setSecurity] = useState(false);
   const [code, setCode] = useState(false);
@@ -98,13 +101,15 @@ export function MainWindow() {
       <header className="titlebar" data-tauri-drag-region>
         <button className="brand" aria-label="Version history" title="Version history" onClick={() => setHistory(true)}><Logo /></button>
         <span className="name" data-tauri-drag-region>KeyHandoff</span>
+        {!open && gate?.overnight && <span style={{fontSize:12,color:"var(--accent-ink)"}} title="Approved jobs can still receive selected keys. Unlock to manage access.">Overnight access on</span>}
+        {open && view && !overlay && <button className="update" title="Automations and activity" onClick={() => setAutomations(true)}>{gate?.update ? "Jobs" : "Automations"}</button>}
         {gate?.update && (
           <button
             className="update"
             title={`KeyHandoff ${gate.update.version} is downloaded and verified.${gate.update.asks_password ? " Installing asks for your password." : ""} Restarting locks KeyHandoff.`}
             onClick={() => void run(gateApi.updateNow())}
           >
-            Restart to update
+            {gate?.overnight || open ? "Update" : "Restart to update"}
           </button>
         )}
         {open && view && !view.remembered && (
@@ -123,6 +128,7 @@ export function MainWindow() {
         <Presence show={Boolean(gate && !open)}>{gate && !open && <Gate gate={gate} />}</Presence>
         <Presence show={Boolean(view && !safeOn)}>{view && !safeOn && <Home view={view} run={run} onCard={() => void run(api.prepareCard())} onSend={() => setSending("pick")} onSettings={() => setSettings(true)} onCode={() => setCode(true)} />}</Presence>
       </main>
+      {open && view && automations && !overlay && <AutomationDialog remembered={view.remembered} onClose={() => setAutomations(false)} />}
       <Presence show={history} fx="pop" inMs={320} outMs={220}>{history && <HistoryDialog onClose={() => setHistory(false)} />}</Presence>
       <Presence show={Boolean(view && safeOn)} fx="fade">{view && safeOn && <SafeCopy view={view} />}</Presence>
       <Presence show={Boolean(view?.accepted)}>{view?.accepted && <AcceptSheet item={view.accepted} run={run} />}</Presence>
@@ -1203,4 +1209,149 @@ function lifetime(k: KeyView): string {
 function describe(k: KeyView): string {
   const added = new Date(k.added_at * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short" });
   return `${k.label}, ${k.from ? `from ${k.from}` : "added by you"} on ${added}`;
+}
+type JobRow = {
+  task: string; folder: string; command: string; keys: string[]; mapping: Record<string,string>; previous: string[];
+  next: string; last: string; result: number; state: string; approved: boolean;
+  eligible: boolean; until: number | null; fingerprint: string; problem: string | null;
+};
+type JobList = { rows: JobRow[]; warning: string | null; active: [string,number][]; saved: [string,string,string,string[]][] };
+type JobEvent = { at: number; subject: string; action: string; keys: string[] };
+type JobChoice = { action: string; title: string; detail: string; row?: JobRow; task?: string; fingerprint?: string };
+const dateLabel = (time: number) => new Date(time * 1000).toLocaleString([], {month:"short",day:"numeric",hour:"numeric",minute:"2-digit"});
+const prettyTask = (name: string) => name.replace(/^\\/, "");
+function AutomationDialog({ remembered, onClose }: { remembered: boolean; onClose: () => void }) {
+  const [activity, setActivity] = useState(false);
+  const [list, setList] = useState<JobList | null>(null);
+  const [events, setEvents] = useState<JobEvent[]>([]);
+  const [filter, setFilter] = useState("");
+  const [choice, setChoice] = useState<JobChoice | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const password = useRef<HTMLInputElement>(null);
+  const body = useRef<HTMLDivElement>(null);
+  const call = <T,>(action: string, c?: JobChoice, passphrase = "") => invoke<T>("automations", {
+    action, task: c?.row?.task ?? c?.task ?? "", fingerprint: c?.row?.fingerprint ?? c?.fingerprint ?? "", passphrase,
+  });
+  async function refresh(log: boolean) {
+    setBusy(true); setError("");
+    try {
+      if (log) {
+        const [rows, warning] = await call<[JobEvent[],boolean]>("activity");
+        setEvents(rows);
+        if (warning) setError("Some history could not be verified or saved. This list may be incomplete.");
+      } else { setList(await call<JobList>("list")); }
+    } catch (e) { setError(String(e)); }
+    finally { setBusy(false); }
+  }
+  useEffect(() => { void refresh(activity); }, [activity]);
+  useEffect(() => { if (body.current) body.current.scrollTop = 0; password.current?.focus(); }, [choice, activity]);
+  const change = (c: JobChoice | null) => { setChoice(c); setError(""); setNotice(""); };
+  async function confirm(c: JobChoice) {
+    setBusy(true); setError("");
+    if (body.current) body.current.scrollTop = 0;
+    try {
+      const pending = call(c.action, c, password.current?.value);
+      if (password.current) password.current.value = "";
+      await pending;
+      setChoice(null);
+      setNotice(c.action === "arm" ? "Locked access is ready. Keep KeyHandoff running." : "Access updated. The Windows schedule hasn’t changed.");
+      await refresh(false);
+    } catch (e) { setError(String(e)); setBusy(false); }
+  }
+  const matching = events.filter(e => [e.subject,e.action,...e.keys].join(" ").toLowerCase().includes(filter.trim().toLowerCase()));
+  const needsPassword = choice?.action === "approve" || choice?.action === "arm";
+  const details = (r: JobRow) => <div className="job-facts">
+    <strong>Variables and saved keys</strong>{Object.entries(r.mapping).map(([variable,key]) => <div key={variable}>{variable} → {key}</div>)}
+    <strong>Folder</strong><div>{r.folder}</div>
+    <strong>Command</strong><div>{r.command}</div>
+  </div>;
+  return <VaultDialog className="history jobs" onClose={onClose}>
+    <style>{`
+      .jobs .job-body{overflow:auto;padding:14px 16px 18px;min-height:0;font-size:13px;line-height:1.45;overflow-wrap:anywhere}
+      .jobs .history-head{padding:13px 16px;gap:8px}
+      .jobs .tabs{display:flex;gap:5px;align-items:center;flex:1}
+      .jobs .tabs button,.jobs .job-link{font:inherit;font-size:13px;padding:7px 9px;border-radius:7px;color:var(--text-2)}
+      .jobs .tabs button[aria-pressed=true]{background:#c6b6ff20;color:var(--accent-ink);font-weight:600}
+      .jobs .job-card{background:#ffffff05;border:1px solid var(--hair-strong);border-radius:12px;padding:14px;margin:0 0 12px}
+      .jobs h3{font-size:15px;line-height:1.3;margin:0 0 7px;color:var(--text)}
+      .jobs p{margin:6px 0 10px;color:var(--text-2)}
+      .jobs .job-ok{color:#9ddcca}.jobs .job-warn{color:#ffc689}
+      .jobs .job-facts{margin:10px 0;padding:0 0 4px;color:var(--text-2);white-space:pre-wrap;user-select:text}
+      .jobs .job-facts strong{display:block;margin-top:9px;font-weight:500;font-size:11px;color:var(--text-3)}
+      .jobs summary{cursor:pointer;font-size:12px;color:var(--accent-ink);padding:5px 0}
+      .jobs .btn{width:100%;height:auto;min-height:36px;white-space:normal;padding:8px;margin-top:8px;font-size:13px}
+      .jobs input{box-sizing:border-box;width:100%;background:#ffffff08;border:1px solid var(--hair-strong);color:var(--text);border-radius:7px;padding:10px}
+      .jobs .event{border-bottom:1px solid var(--hair);padding:12px 0}
+      .jobs time,.jobs small{display:block;color:var(--text-2);font-size:12px}
+      .jobs button:disabled{opacity:.55}.jobs .job-link:hover{background:#ffffff0d}
+    `}</style>
+    <div className="history-inner">
+      <header className="history-head">
+        <div className="tabs">{["Automations","Activity"].map((t,i) => <button key={t} disabled={busy} aria-pressed={activity === Boolean(i)}
+          onClick={() => { change(null); setActivity(Boolean(i)); }}>{t}</button>)}</div>
+        {!choice && <button className="job-link" aria-label="Refresh" disabled={busy} onClick={() => void refresh(activity)}><RefreshCw size={15}/></button>}
+        <button className="history-close" aria-label="Close" onClick={onClose}><X size={16}/></button>
+      </header>
+      <div className="job-body" ref={body}>
+        {busy && <p role="status">{choice ? "Checking access…" : activity ? "Reading activity…" : "Checking Windows tasks…"}</p>}
+        {error && <p role="alert" className="job-warn">{error}</p>}
+        {notice && <p role="status" className="job-ok">{notice}</p>}
+        {choice ? <form onSubmit={e => {e.preventDefault(); if (!busy) void confirm(choice);}}>
+          <h3>{choice.title}</h3>
+          <strong>{prettyTask(choice.row?.task ?? choice.task ?? "")}</strong>
+          <p>{choice.detail}</p>
+          {choice.row && details(choice.row)}
+          {needsPassword && <><p className="job-warn">PowerShell receives the actual key values. Only approve scripts and folders you trust, including other files the script loads.</p>
+            <label>Vault passphrase<input ref={password} type="password" autoComplete="off" required/></label></>}
+          <button className="btn primary" disabled={busy}>{choice.title}</button>
+          <button className="btn secondary" type="button" disabled={busy} onClick={() => change(null)}>Cancel</button>
+        </form> : activity ? <>
+          <h3>Recent activity</h3>
+          <p>Up to 1,000 access and vault events on this computer. A successful exit doesn’t confirm report delivery.</p>
+          <input type="search" placeholder="Find a job, key or result" aria-label="Filter activity" value={filter} onChange={e => setFilter(e.target.value)}/>
+          {!busy && !matching.length && <p>{filter ? "No matching events." : "No events yet."}</p>}
+          {matching.map((e,i) => <div className="event" key={i}>
+            <time>{new Date(e.at*1000).toLocaleString()}</time>
+            <strong className={/denied|unknown|refused|fail/i.test(e.action) ? "job-warn" : /Finished/.test(e.action) ? "job-ok" : ""}>{e.action}</strong>
+            <div>{e.subject}</div><small>{e.keys.join(", ")}</small>
+          </div>)}
+        </> : list && <>
+          {list.warning && <p className="job-warn">{list.warning}</p>}
+          {list.rows.length === 0 && !list.warning && <><h3>No scheduled jobs found</h3><p>Windows tasks that start the installed KeyHandoff command directly appear here.</p></>}
+          {list.rows.map(r => <section className="job-card" key={r.task}>
+            <h3>{prettyTask(r.task)}</h3>
+            <strong className={r.approved ? "job-ok" : "job-warn"}>{r.until ? "Works while locked until " + dateLabel(r.until) : r.approved ? "Approved while unlocked" : "Needs review"}</strong>
+            <p>{r.state === "Disabled" ? "Disabled in Windows" : r.state === "Running" ? "Running now" : r.next ? "Next run · " + r.next : "No next time reported"}</p>
+            {r.last && <small>Windows last run · {r.last} · {r.result === 0 ? "Success" : "Result " + r.result}</small>}
+            {r.problem && <p className="job-warn">{r.problem}</p>}
+            {r.command && <>
+              <p>Keys · {r.keys.join(", ")}</p>
+              {r.previous.length > 0 && <><p className="job-warn">Also approved earlier · {r.previous.join(", ")}</p>
+                <button className="job-link" onClick={() => change({action:"old",row:r,title:"Remove earlier approvals",detail:"Remove access to " + r.previous.join(", ") + " for this exact command and stop its locked access."})}>Remove earlier approvals</button></>}
+              <details><summary>Review command and folder</summary>{details(r)}</details>
+              {!r.problem && !r.approved && <button className="btn primary" onClick={() => change({action:"approve",row:r,title:"Approve background access",detail:"Allow this exact command and these keys in this folder whenever the vault is open. This includes other matching launches. Nothing runs now."})}>Review and approve</button>}
+              {r.approved && !r.until && (remembered ? <p>To lock the vault between runs, open Settings → Security, select Ask to unlock and save. Then return here.</p> : r.eligible ?
+                <button className="btn primary" onClick={() => change({action:"arm",row:r,title:"Allow for 7 days",detail:"Only these keys stay available in memory while the vault is locked. The job must run through Windows Task Scheduler. You can stop access here at any time. Stay signed in and keep KeyHandoff open. Quitting ends access early."})}>Allow while locked</button> :
+                <p>Locked access requires your own permanent keys without server restrictions.</p>)}
+              {r.approved && <button className="job-link" onClick={() => change({action:"pause",row:r,title:"Pause background access",detail:"Stop automatic access for all keys for this command. Personal approvals stay in place. Windows may still try to run it."})}>Pause</button>}
+              {r.approved && <button className="job-link" onClick={() => change({action:"revoke",row:r,title:"Revoke command access",detail:"Remove all saved personal and scheduled approvals for this command in this folder. This does not stop a run already in progress."})}>Revoke access</button>}
+            </>}
+          </section>)}
+          {list.active.map(([task,until]) => <section key={task} className="job-card">
+            <strong>{prettyTask(task)}</strong><p>Locked access expires {dateLabel(until)} or when you quit. Changed jobs must be reviewed again.</p>
+            <button className="btn secondary" onClick={() => change({task,action:"stop",title:"Stop locked access",detail:"The job can still run when the vault is open."})}>Stop locked access</button>
+          </section>)}
+          {list.saved.length > 0 && <details><summary>All saved background approvals ({list.saved.length})</summary>
+            <p>Includes older commands and removed tasks. Saved fingerprints cannot reconstruct the original arguments.</p>
+            {list.saved.map(([id,program,folder,names]) => <section className="job-card" key={id+program+folder}>
+              <strong>{names.join(", ")}</strong><p>{program}<br/>{folder}</p><small>Command {id.slice(0,12)}</small>
+              <button className="btn secondary" onClick={() => change({action:"remove",fingerprint:id,title:"Remove saved approval",task:program,detail:folder+" · "+names.join(", ")+" · "+id.slice(0,12)+". Removes personal and background access for these saved grants."})}>Remove approval</button>
+            </section>)}</details>}
+          <p>Keep Windows signed in and KeyHandoff running. Locked access ends when you quit. Revoking access won’t stop an existing process.</p>
+        </>}
+      </div>
+    </div>
+  </VaultDialog>;
 }

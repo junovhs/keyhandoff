@@ -118,7 +118,7 @@ fn run(options: &Options, mut out: Out, err: Out, quiet_signals: bool) -> Result
         let placeholders = crate::os::hooked(&program);
         #[cfg(test)]
         let placeholders = placeholders || std::env::var_os("KEYHANDOFF_TEST_PROXY_PORT").is_some();
-        let (mut reply, conn) = ask(&options.profile, &names, &argv, placeholders, options.review)?;
+        let (mut reply, conn) = ask(&options.profile, &names, &argv, placeholders, options.review, &pointers)?;
         if options.review {
             if !reply.reviewed || !reply.values.is_empty() || reply.hook.is_some() {
                 return Err("Background approval was not confirmed. Update the KeyHandoff desktop app and try again.".into());
@@ -135,8 +135,8 @@ fn run(options: &Options, mut out: Out, err: Out, quiet_signals: bool) -> Result
         }
         if let Some(token) = reply.hook {
             env.extend(crate::os::hook_env(&options.profile, &token)?);
-            _run = Some(conn);
         }
+        _run = Some(conn);
     }
 
     let mut child = Command::new(&program)
@@ -158,7 +158,12 @@ fn run(options: &Options, mut out: Out, err: Out, quiet_signals: bool) -> Result
     let status = child.wait().map_err(|e| e.to_string())?;
     let _ = stdout.join();
     let _ = stderr.join();
-    Ok(crate::os::exit_code(status))
+    let code = crate::os::exit_code(status);
+    if let Some(mut conn) = _run {
+        // No command output or environment values cross this channel.
+        let _ = conn.write_all(&code.to_le_bytes());
+    }
+    Ok(code)
 }
 
 /// Copy `from` to `to` through `masker`, on its own thread.
@@ -184,13 +189,13 @@ fn pump(mut from: impl Read + Send + 'static, mut to: Out, mut masker: Masker) -
 /// Ask the running app for `names`, naming the command that will get them.
 /// Returns the reply and the connection, which a run with placeholders holds.
 /// `placeholders`: the program can take placeholders, because the hook for it is loaded.
-fn ask(profile: &str, names: &[&str], argv: &[String], placeholders: bool, review: bool) -> Result<(Reply, Box<dyn crate::os::KeyStream>), String> {
+fn ask(profile: &str, names: &[&str], argv: &[String], placeholders: bool, review: bool, mapping: &BTreeMap<String, String>) -> Result<(Reply, Box<dyn crate::os::KeyStream>), String> {
     let mut conn = crate::os::connect_keys(profile).map_err(|_| "KeyHandoff isn't running. Open it and try again.".to_string())?;
     // Older servers reject a request without "names" instead of releasing keys.
     let request = if review {
         serde_json::json!({ "review_background": names, "run": argv })
     } else {
-        serde_json::json!({ "names": names, "run": argv, "placeholders": placeholders })
+        serde_json::json!({ "names": names, "run": argv, "placeholders": placeholders, "mapping": mapping, "report": true })
     };
     let mut message = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
     message.push(b'\n');
@@ -207,7 +212,7 @@ fn ask(profile: &str, names: &[&str], argv: &[String], placeholders: bool, revie
 /// Variables whose value is a `handoff:` pointer, from the environment and
 /// the .env file, mapped to the key names. A variable already set to a real
 /// value is left alone, as the loaders do.
-fn pointers(env_file: &Path) -> BTreeMap<String, String> {
+pub(crate) fn pointers(env_file: &Path) -> BTreeMap<String, String> {
     let mut pointers: BTreeMap<String, String> = std::env::vars()
         .filter_map(|(var, value)| value.strip_prefix(PREFIX).map(|name| (var, name.trim().to_string())))
         .collect();
@@ -249,7 +254,7 @@ fn read_env(path: &Path) -> Vec<(String, String)> {
 /// The full path of `name`: as given when it has a folder in it, else the
 /// first match on `PATH` (with `PATHEXT` on Windows). Links aren't followed,
 /// so the prompt shows `python3` as you typed it.
-fn find_program(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_program(name: &str) -> Option<PathBuf> {
     let given = Path::new(name);
     if given.components().count() > 1 {
         return std::path::absolute(given).ok().filter(|p| crate::os::is_program(p));

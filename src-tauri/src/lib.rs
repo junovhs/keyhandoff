@@ -118,6 +118,7 @@ fn now_ms() -> u64 {
 
 #[derive(Serialize)]
 struct GateView {
+    overnight: bool,
     /// setup (no passphrase yet), locked or open.
     state: &'static str,
     /// An older profile whose keys move behind the new passphrase.
@@ -135,10 +136,11 @@ struct GateView {
 }
 
 #[tauri::command]
-fn gate(s: S, updates: State<'_, Arc<Updates>>) -> GateView {
+fn gate(s: S, jobs: State<'_, Arc<core::Jobs>>, updates: State<'_, Arc<Updates>>) -> GateView {
     let (state, migrating) = s.state();
     let recovery = s.recovery.lock().unwrap_or_else(|e| e.into_inner());
     GateView {
+        overnight: jobs.armed(),
         state,
         migrating,
         recovery: recovery.as_ref().map(|r| r.code.to_string()),
@@ -239,13 +241,14 @@ async fn restore_backup(app: AppHandle, code: String, passphrase: String) -> Res
     let Some(picked) = picked else { return Ok(false) };
     let path = picked.into_path().map_err(|e| e.to_string())?;
     let bytes = std::fs::read(&path).map_err(|e| format!("Could not read the backup: {e}"))?;
+    app.state::<Arc<core::Jobs>>().clear();
     opening(app, Box::new(move |locked, _| locked.restore(&bytes, &code, &passphrase))).await?;
     Ok(true)
 }
 
 #[tauri::command]
 fn remove_pin(app: AppHandle, h: H) -> Result<(), String> {
-    done(&app, h.remove_pin())
+    done(&app, h.remove_pin().inspect(|_| h.jobs().record("Vault", "Removed PIN", &[])))
 }
 
 /// Two groups of the recovery code, typed back to show it was written down.
@@ -257,17 +260,25 @@ fn recovery_done(app: AppHandle, s: S, groups: Vec<String>) -> Result<(), String
 
 #[tauri::command]
 fn remember(app: AppHandle, s: S, on: bool) -> Result<(), String> {
-    done(&app, s.remember(on))
+    let result = s.remember(on);
+    if result.is_ok() {
+        let jobs = app.state::<Arc<core::Jobs>>();
+        if on { jobs.clear(); }
+        jobs.record("KeyHandoff", if on { "Remember enabled" } else { "Ask to unlock enabled" }, &[]);
+    }
+    done(&app, result)
 }
 
 #[tauri::command]
 fn set_lock_after(app: AppHandle, s: S, minutes: Option<u32>) -> Result<(), String> {
-    done(&app, s.set_lock_after(minutes, now_ms()))
+    done(&app, s.set_lock_after(minutes, now_ms()).inspect(|_| app.state::<Arc<core::Jobs>>().record("KeyHandoff", "Automatic lock settings changed", &[])))
 }
 
 #[tauri::command]
 fn lock(app: AppHandle, s: S) -> Result<(), String> {
-    done(&app, s.lock())
+    let result = s.lock();
+    if result.is_ok() { app.state::<Arc<core::Jobs>>().record("KeyHandoff", "Vault locked", &[]); }
+    done(&app, result)
 }
 
 /// Open the locked profile with `how`, then open the files that waited.
@@ -282,6 +293,44 @@ async fn opening(app: AppHandle, how: session::How<'static>) -> Result<(), Strin
     })
     .await;
     result.map_err(|e| e.to_string())?
+}
+
+struct JobProfile(String);
+
+#[tauri::command]
+async fn automations(window: WebviewWindow, app: AppHandle, action: String, task: String, fingerprint: String, passphrase: String) -> Result<serde_json::Value, String> {
+    let password = Zeroizing::new(passphrase);
+    if window.label() != MAIN { return Err("Open the main KeyHandoff window.".into()) }
+    let profile = app.state::<JobProfile>().0.clone();
+    let session = app.state::<Arc<Session>>().inner().clone();
+    let jobs = app.state::<Arc<core::Jobs>>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let h = session.touch(now_ms())?;
+        if action == "activity" { return Ok(serde_json::json!(jobs.activity())) }
+        if action == "stop" { jobs.stop(&task); return Ok(serde_json::Value::Null) }
+        if action == "remove" { h.revoke_saved(&fingerprint)?; return Ok(serde_json::Value::Null) }
+        let tasks = if profile == "default" { core::scheduled(None) } else { Err("Task discovery requires the default profile.".into()) };
+        if action == "list" {
+            let warning = tasks.as_ref().err().cloned();
+            let rows = h.job_views(tasks.unwrap_or_default());
+            return Ok(serde_json::json!({"rows":rows,"warning":warning,"active":jobs.active(),"saved":h.saved_jobs()}))
+        }
+        let row = tasks?.into_iter().find(|t| t.task == task).ok_or("Task no longer found. Refresh the list.")?;
+        if matches!(action.as_str(), "approve" | "arm") {
+            if action == "arm" && session.remembered() {
+                return Err("Turn off Remember in Security before allowing a locked run.".into())
+            }
+            let dir = store::profile_dir(&profile);
+            let slots = slots::Slots::load(&dir)?;
+            if slots.unlock(&password).is_err() {
+                jobs.record("Automations", "Passphrase check failed", &[]);
+                return Err("Check your vault passphrase and try again.".into())
+            }
+        }
+        if !session.current().is_some_and(|current| Arc::ptr_eq(&current, &h)) { return Err("Vault locked. Review again.".into()) }
+        h.manage_job(row, &fingerprint, &action)?;
+        Ok(serde_json::Value::Null)
+    }).await.map_err(|_| "Could not finish the automation review.".to_string())?
 }
 
 /// Not activity: the screens refresh on every change, including the clock.
@@ -441,12 +490,12 @@ fn forget_contact(app: AppHandle, h: H, id: String) -> Result<(), String> {
 
 #[tauri::command]
 fn send_kept(app: AppHandle, h: H, contact: String, key: String) -> Result<(), String> {
-    done(&app, h.send_kept(&contact, &key))
+    done(&app, h.send_kept(&contact, &key).inspect(|_| h.record_key_action("Prepared a key for a contact", &key)))
 }
 
 #[tauri::command]
 fn send_kept_to_team(app: AppHandle, h: H, team: String, key: String) -> Result<(), String> {
-    done(&app, h.send_kept_to_team(&team, &key))
+    done(&app, h.send_kept_to_team(&team, &key).inspect(|_| h.record_key_action("Prepared a key for a team", &key)))
 }
 
 #[tauri::command]
@@ -466,7 +515,7 @@ fn paste(app: AppHandle, h: H) -> Result<(), String> {
 
 #[tauri::command]
 fn keep_own(app: AppHandle, h: H, label: String, keep: Keep) -> Result<(), String> {
-    done(&app, h.keep_own(&label, keep))
+    done(&app, h.keep_own(&label, keep).inspect(|_| h.jobs().record("Vault", "Saved a key", &[])))
 }
 
 /// The file picker for a .env file to import. Off the main thread, since it
@@ -484,7 +533,7 @@ fn start_import(app: AppHandle, h: H, file: String) -> Result<(), String> {
 
 #[tauri::command]
 fn finish_import(app: AppHandle, h: H, vars: Vec<String>, keep: Keep) -> Result<(), String> {
-    done(&app, h.finish_import(&vars, keep))
+    done(&app, h.finish_import(&vars, keep).inspect(|_| h.jobs().record("Vault", "Imported keys", &[])))
 }
 
 #[tauri::command]
@@ -519,7 +568,7 @@ fn close_safe(app: AppHandle, h: H) {
 
 #[tauri::command]
 fn set_keep(app: AppHandle, h: H, id: String, keep: Keep) -> Result<(), String> {
-    done(&app, h.set_keep(&id, keep))
+    done(&app, h.set_keep(&id, keep).inspect(|_| h.record_key_action("Changed key lifetime", &id)))
 }
 
 #[tauri::command]
@@ -534,7 +583,7 @@ fn copy_pointer(app: AppHandle, h: H, id: String) -> Result<(), String> {
 
 #[tauri::command]
 fn set_hosts(app: AppHandle, h: H, id: String, hosts: String) -> Result<(), String> {
-    done(&app, h.set_hosts(&id, &hosts))
+    done(&app, h.set_hosts(&id, &hosts).inspect(|_| h.record_key_action("Changed allowed servers", &id)))
 }
 
 #[tauri::command]
@@ -670,17 +719,23 @@ pub fn run() {
         .manage(Arc::new(typing::Typing::default()))
         .manage(updates.clone())
         .invoke_handler(tauri::generate_handler![
-            gate, open_site, suggest, set_up, unlock, recover, recovery_done, save_backup, restore_backup, lock, remember, set_lock_after, unlock_pin, add_pin, remove_pin, view, send_kept, send_kept_to_team, prepare_card, save_card_file, open_handoff_file, copy_card, save_team, delete_team, forget_contact, welcome, pick_folder, make_folder_team, join_team, close_invite, add_to_team, remove_from_team, turn_away, set_nearby, send_nearby, start_pairing, cancel_pairing, pair_with, confirm_pairing, share_with_folder_team, replace, keep_replacement, add, retry, paste, keep_own, pick_env_file, start_import, finish_import, close_import, copy_sealed, copy_request, drag_out, close_safe, set_keep,
+            automations, gate, open_site, suggest, set_up, unlock, recover, recovery_done, save_backup, restore_backup, lock, remember, set_lock_after, unlock_pin, add_pin, remove_pin, view, send_kept, send_kept_to_team, prepare_card, save_card_file, open_handoff_file, copy_card, save_team, delete_team, forget_contact, welcome, pick_folder, make_folder_team, join_team, close_invite, add_to_team, remove_from_team, turn_away, set_nearby, send_nearby, start_pairing, cancel_pairing, pair_with, confirm_pairing, share_with_folder_team, replace, keep_replacement, add, retry, paste, keep_own, pick_env_file, start_import, finish_import, close_import, copy_sealed, copy_request, drag_out, close_safe, set_keep,
             forget, copy_pointer, set_hosts, set_name, answer, revoke_session, dismiss, ready, update_now,
             typing_available, typing_view, start_typing, cancel_typing, type_key
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
             let (profile, starter) = (args.profile.clone(), handle.clone());
+            let jobs = Arc::new(core::Jobs::default());
+            app.manage(jobs.clone());
+            app.manage(JobProfile(profile.clone()));
+            let opening_jobs = jobs.clone();
             let start: session::Start = Box::new(move |store, settings| {
                 let outbox = os::runtime_dir().join(format!("handoff-{profile}"));
                 let notify = starter.clone();
-                Handoff::open(store, settings, outbox, Clipboard::system(), Box::new(move || changed(&notify)))
+                let h = Handoff::open(store, settings, outbox, Clipboard::system(), Box::new(move || changed(&notify)))?;
+                h.attach_jobs(opening_jobs.clone(), &store::profile_dir(&profile));
+                Ok(h)
             });
             let session = Arc::new(Session::new(store::profile_dir(&args.profile), &args.profile, start)?);
             app.manage(session.clone());
@@ -695,15 +750,23 @@ pub fn run() {
             // Programs that ask while locked wait for the user to open and unlock the window.
             let asking = handle.clone();
             let serving = session.clone();
+            let serving_jobs = jobs.clone();
             let serve: os::ServeKeys = Arc::new(move |peer, stream| {
                 if serving.current().is_none() {
+                    #[cfg(windows)]
+                    if serving_jobs.armed() && peer.unattended_origin().is_some() {
+                        return pointer::serve_locked(&serving_jobs, &peer, stream);
+                    }
                     if let Some(main) = asking.get_webview_window(MAIN) {
                         let _ = main.request_user_attention(Some(UserAttentionType::Informational));
                     }
                 }
                 match serving.wait_open(UNLOCK_WAIT) {
                     Some(handoff) => pointer::serve(&handoff, &peer, stream),
-                    None => pointer::refuse(stream, "KeyHandoff is locked. Unlock it and try again."),
+                    None => {
+                        serving_jobs.record("Locked vault", "Access refused · unlock timed out", &[]);
+                        pointer::refuse(stream, "KeyHandoff is locked. Unlock it and try again.")
+                    }
                 }
             });
             if let Err(e) = os::listen_for_keys(&args.profile, serve) {
@@ -746,6 +809,8 @@ pub fn run() {
                     } else {
                         session.lock_if_idle(now)
                     };
+                    jobs.expire();
+                    if locked { jobs.record("KeyHandoff", "Vault locked automatically", &[]); }
                     if locked || now.saturating_sub(expiry) >= EXPIRY_CHECK.as_millis() as u64 {
                         expiry = now;
                         changed(&ticker);

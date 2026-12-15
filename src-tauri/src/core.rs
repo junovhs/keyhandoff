@@ -184,6 +184,7 @@ struct PairingWith {
 }
 
 struct Core {
+    jobs: Arc<Jobs>,
     store: Store,
     settings: Settings,
     identity: Identity,
@@ -477,6 +478,7 @@ impl Handoff {
         os::private_dir(&outbox).map_err(|e| e.to_string())?;
         clear_outbox(&outbox);
         let core = Core {
+            jobs: Arc::default(),
             store,
             settings,
             identity,
@@ -600,6 +602,7 @@ impl Handoff {
         let (label, secret) = core.kept(key_id)?;
         let team = core.teams.iter().find(|t| hex(&t.id) == team_id).ok_or("That team is no longer here.")?.clone();
         let (file, text) = core.seal_bundle(&team, &label, &secret)?;
+        core.jobs.invalidate(parse_id(key_id)?);
         core.vault.set_team(parse_id(key_id)?, &team.name);
         core.store.save_vault(&core.vault)?;
         let used_up = core.used_up(&team.members);
@@ -882,6 +885,7 @@ impl Handoff {
         if !keys.contains(&id) {
             keys.push(id);
         }
+        core.jobs.invalidate(id);
         core.vault.set_team(id, &name);
         core.store.save_vault(&core.vault)?;
         core.write_team(index)?;
@@ -1045,11 +1049,13 @@ impl Handoff {
             return Err("There is no caught key to keep.".into());
         };
         let secret = Secret::new(secret.expose().to_vec());
+        core.jobs.invalidate(id);
         if !core.vault.replace(id, &secret) {
             return Err("That key is no longer here.".into());
         }
         core.store.save_vault(&core.vault)?;
         let label = core.vault.items().iter().find(|i| i.id == id).map(|i| i.label.clone()).unwrap_or_default();
+        core.jobs.record("Vault", "Key replaced", std::slice::from_ref(&label));
         for team in &mut core.folder_teams {
             if let Role::Keeper { to_replace, .. } = &mut team.role {
                 to_replace.retain(|k| *k != id);
@@ -1339,6 +1345,7 @@ impl Handoff {
     pub fn set_keep(&self, id: &str, keep: Keep) -> Result<(), String> {
         let mut core = self.lock();
         let id = parse_id(id)?;
+        core.jobs.invalidate(id);
         if !core.vault.set_keep(id, keep) {
             return Err("That key is no longer here.".into());
         }
@@ -1349,9 +1356,12 @@ impl Handoff {
     pub fn forget(&self, id: &str) -> Result<(), String> {
         let mut core = self.lock();
         let id = parse_id(id)?;
+        core.jobs.invalidate(id);
+        let removed = core.vault.items().iter().find(|i| i.id == id).map(|i| i.label.clone());
         if core.vault.remove(id) {
             core.store.save_vault(&core.vault)?;
             core.prune_approvals()?;
+            core.jobs.record("Vault", "Key removed", removed.as_slice());
         }
         if core.accepted == Some(id) {
             core.accepted = None;
@@ -1409,6 +1419,7 @@ impl Handoff {
             .collect::<Result<Vec<_>, _>>()?;
         let mut core = self.lock();
         let ca = core.vault.items().iter().find(|i| i.id == id).ok_or("That key is no longer here.")?.ca.clone();
+        core.jobs.invalidate(id);
         core.vault.set_hosts(id, hosts, ca);
         core.store.save_vault(&core.vault)
     }
@@ -1657,6 +1668,7 @@ impl Handoff {
     /// Remove this grant before another runner can use it.
     pub fn revoke_session(&self, id: u64) {
         self.lock().grants.retain(|grant| grant.id != id);
+        self.jobs().record("Agent session", "Temporary access revoked", &[]);
         (self.notify)();
     }
 
@@ -1675,6 +1687,16 @@ impl Handoff {
             return Err("A background request can only be allowed once, unless you already allowed this exact command yourself.".into());
         }
         let ask = core.program.take().ok_or("No program is waiting.")?;
+        let labels = core.program_view(&ask).keys;
+        let origin = ask.peer.agent.clone().unwrap_or_else(|| display_name(&ask.peer.program));
+        core.jobs.record(&origin, match answer {
+            Answer::Deny => "Denied by you",
+            Answer::Once => "Allowed once",
+            Answer::Always => "Chose always allow",
+            Answer::AlwaysBackground => "Chose background approval",
+            Answer::Session => "Allowed session for 30 minutes",
+            Answer::ForNow => "Allowed command for 30 minutes",
+        }, &labels);
         let _ = ask.reply.send(answer);
         Ok(())
     }
@@ -3687,6 +3709,130 @@ mod tests {
     /// runs without asking, and an edited script asks again. On Windows the
     /// key goes in the program's environment (no TLS hook there yet), so this
     /// is the whole check there.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Run from an isolated folder with bin/keyhandoff.exe. Creates and removes an on-demand Windows task."]
+    fn live_windows_overnight() {
+        let base = std::env::current_exe().unwrap().parent().unwrap().to_owned();
+        let cli = base.join(r"bin\keyhandoff.exe");
+        assert!(cli.is_file());
+        let name = format!("overnight-test-{}", OsRng.next_u64());
+        let folder = base.join(&name);
+        fs::create_dir(&folder).unwrap();
+        let script = folder.join("night.ps1");
+        fs::write(&script, "if ($env:SYNTHETIC -ne 'dummy_overnight_value') {exit 37}; exit 0").unwrap();
+        fs::write(folder.join(".env"), "SYNTHETIC=handoff:Night").unwrap();
+        let args = format!("run --profile {name} -- powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\"", script.display());
+        let ps = |script: &str| {
+            std::process::Command::new(system_powershell()).env("TEST_NAME",&name).env("TEST_CLI",&cli)
+                .env("TEST_ARGS",&args).env("TEST_DIR",&folder)
+                .args(["-NoProfile","-NonInteractive","-Command",script]).status().unwrap().success()
+        };
+        let me = app("Isolated");
+        let jobs = me.handoff.jobs();
+        me.handoff.lock().vault.add("Night",None,None,&Secret::new(b"dummy_overnight_value".to_vec()),Keep::Forever,now());
+        let task = || Scheduled {task: format!("\\{name}"), folder: folder.display().to_string(), args: args.clone(),
+            state:"Ready".into(), result:0, next:String::new(), last:String::new()};
+        let p = task().plan().unwrap();
+        me.handoff.manage_job(task(), &p.fingerprint,"approve").unwrap();
+        me.handoff.manage_job(task(), &p.fingerprint,"arm").unwrap();
+        drop(me);
+        let locked = jobs.clone();
+        let (tx, rx) = mpsc::channel();
+        os::listen_for_keys(&name,Arc::new(move |peer,stream| {
+            let origin = peer.unattended_origin();
+            eprintln!("Scheduled origin {origin:?}, agent {:?}",peer.agent);
+            if origin.is_some() && locked.armed() {
+                crate::pointer::serve_locked(&locked,&peer,stream);
+            }
+            let _ = tx.send(());
+        })).unwrap();
+        let started = ps(r#"$ErrorActionPreference='Stop'
+            $action=New-ScheduledTaskAction -Execute $env:TEST_CLI -Argument $env:TEST_ARGS -WorkingDirectory $env:TEST_DIR
+            Register-ScheduledTask -TaskName $env:TEST_NAME -Action $action | Out-Null
+            Start-ScheduledTask -TaskName $env:TEST_NAME"#);
+        let completed = started && rx.recv_timeout(Duration::from_secs(45)).is_ok();
+        let cleaned = ps("Unregister-ScheduledTask -TaskName $env:TEST_NAME -Confirm:$false -ErrorAction Stop");
+        for row in jobs.activity().0 { eprintln!("{} {}",row.subject,row.action) }
+        assert!(cleaned && completed && jobs.activity().0.iter().any(|e| e.action == "Finished · exit 0"));
+    }
+
+    #[test]
+    fn automation_history_is_sealed_bounded_and_detects_edits() {
+        let me = app("Juno");
+        let h = &me.handoff;
+        let jobs = Arc::new(Jobs::default());
+        h.attach_jobs(jobs.clone(), &me.data);
+        jobs.record("Synthetic night job", "Finished", &["OtherKey".into()]);
+        let path = me.data.join("activity-v1.bin");
+        let mut bytes = fs::read(&path).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("OtherKey"));
+        let reopened = Jobs::default();
+        reopened.journal.lock().unwrap().open(&me.data, &h.lock().identity);
+        assert_eq!(reopened.activity().0[0].subject, "Synthetic night job");
+        bytes[25] ^= 1;
+        fs::write(&path, &bytes).unwrap();
+        let corrupt = Jobs::default();
+        corrupt.journal.lock().unwrap().open(&me.data, &h.lock().identity);
+        assert!(corrupt.activity().1);
+        corrupt.record("test", "test", &[]);
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        let bounded = Jobs::default();
+        for _ in 0..1002 { bounded.record("test", "test", &[]) }
+        assert_eq!(bounded.activity().0.len(), 1000);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn automation_ticket_rechecks_task_script_mapping_keys_expiry_and_revocation() {
+        let me = app("Juno");
+        let h = &me.handoff;
+        let folder = me.data.join("My Project");
+        fs::create_dir_all(&folder).unwrap();
+        let script = folder.join("job.ps1");
+        fs::write(&script, "exit 0").unwrap();
+        fs::write(folder.join(".env"), "JOB_VALUE=handoff:Example").unwrap();
+        let task = || Scheduled {
+            task: "Night".into(), folder: folder.display().to_string(),
+            args: format!("run -- powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\"",script.display()),
+            next: String::new(), last: String::new(), state: "Running".into(), result: 0,
+        };
+        const SYNTHETIC: &[u8] = b"dp_synthetic_example1234567890";
+        h.lock().vault.add("Example", None, None, &Secret::new(SYNTHETIC.to_vec()), Keep::Forever, now());
+        let p = task().plan().unwrap();
+        let jobs = h.jobs();
+        let fetch = || jobs.locked_values(&p.peer, &p.names, &p.mapping, vec![task()]);
+        assert!(h.manage_job(task(), &p.fingerprint, "arm").is_err());
+        h.manage_job(task(), &p.fingerprint, "approve").unwrap();
+        assert!(fetch().is_err());
+        h.manage_job(task(), &p.fingerprint, "arm").unwrap();
+        assert_eq!(fetch().unwrap().1[0].expose(), SYNTHETIC);
+        let agent = Peer { agent: Some("Claude".into()), ..p.peer.clone() };
+        assert!(jobs.locked_values(&agent, &p.names, &p.mapping, vec![task()]).is_err());
+        let mut idle = task();
+        idle.state = "Ready".into();
+        assert!(jobs.locked_values(&p.peer, &p.names, &p.mapping, vec![idle]).is_err());
+        assert!(jobs.locked_values(&p.peer, &p.names, &Mapping::new(), vec![task()]).is_err());
+        fs::write(&script,"exit 1").unwrap();
+        assert!(fetch().is_err());
+        assert!(h.manage_job(task(), &p.fingerprint, "arm").is_err());
+        fs::write(&script,"exit 0").unwrap();
+        fs::write(folder.join(".env"), "JOB_VALUE=handoff:Different").unwrap();
+        assert!(fetch().is_err());
+        fs::write(folder.join(".env"), "JOB_VALUE=handoff:Example").unwrap();
+        jobs.tickets()[0].until = 0;
+        assert!(fetch().is_err());
+        h.manage_job(task(), &p.fingerprint, "arm").unwrap();
+        h.manage_job(task(), &p.fingerprint, "pause").unwrap();
+        assert!(fetch().is_err());
+        assert!(!h.job_views(vec![task()])[0].approved);
+        h.manage_job(task(), &p.fingerprint, "approve").unwrap();
+        h.manage_job(task(), &p.fingerprint, "arm").unwrap();
+        h.manage_job(task(), &p.fingerprint, "revoke").unwrap();
+        assert!(fetch().is_err());
+        assert!(h.lock().approvals.is_empty());
+    }
+
     #[test]
     fn background_review_saves_current_keys_without_starting_the_job() {
         use crate::run::tests::{finished, start};
@@ -5275,5 +5421,425 @@ s.on('error', () => console.log('refused'));
         assert_eq!(env_line("API key"), "API_KEY=\"handoff:API key\"");
         assert_eq!(env_line("1Password"), "KEY_1PASSWORD=handoff:1Password");
         assert!(clean_text("a\nb", 64).is_none());
+    }
+}
+
+// Activity is a bounded, authenticated snapshot. A log-only key and explicit
+// time-limited tickets may survive lock. Neither can open the vault.
+type Mapping = std::collections::BTreeMap<String, String>;
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Event {
+    at: u64,
+    subject: String,
+    action: String,
+    keys: Vec<String>,
+}
+#[derive(Default)]
+struct Journal {
+    seal: Option<(PathBuf, Zeroizing<[u8; 32]>)>,
+    rows: Vec<Event>,
+    warning: bool,
+}
+impl Journal {
+    fn open(&mut self, dir: &Path, identity: &Identity) {
+        use sha2::{Digest, Sha256};
+        use chacha20poly1305::{XChaCha20Poly1305, KeyInit, aead::Aead};
+        let mut hash = Sha256::new();
+        hash.update(b"KeyHandoff/activity/v1");
+        hash.update(identity.to_bytes().as_slice());
+        let key = Zeroizing::new(<[u8; 32]>::from(hash.finalize()));
+        if self.seal.as_ref().is_some_and(|(_, old)| old == &key) { return }
+        let path = dir.join("activity-v1.bin");
+        let cipher = XChaCha20Poly1305::new((&*key).into());
+        let rows = match fs::metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(vec![]),
+            Ok(m) if m.len() <= 12_000_000 => fs::read(&path).ok().and_then(|b| {
+                let (nonce, body) = b.split_at_checked(24)?;
+                let plain = Zeroizing::new(cipher.decrypt(nonce.into(), body).ok()?);
+                serde_json::from_slice::<Vec<Event>>(&plain).ok()
+            }),
+            _ => None,
+        };
+        self.warning = rows.is_none();
+        self.rows = rows.unwrap_or_default();
+        self.seal = (!self.warning).then_some((path, key));
+    }
+
+    fn push(&mut self, event: Event) {
+        use chacha20poly1305::{XChaCha20Poly1305, KeyInit, aead::Aead};
+        self.rows.push(event);
+        if self.rows.len() > 1000 { self.rows.remove(0); }
+        let Some((path, key)) = &self.seal else { return };
+        self.warning = (|| -> Option<()> {
+            let cipher = XChaCha20Poly1305::new((&**key).into());
+            let mut nonce = [0; 24];
+            OsRng.fill_bytes(&mut nonce);
+            let plain = Zeroizing::new(serde_json::to_vec(&self.rows).ok()?);
+            let mut bytes = nonce.to_vec();
+            bytes.extend(cipher.encrypt((&nonce).into(), plain.as_slice()).ok()?);
+            let tmp = path.with_extension(format!("{}.tmp", OsRng.next_u64()));
+            os::write_private(&tmp, &bytes).ok()?;
+            fs::rename(tmp, path).ok()
+        })().is_none();
+    }
+}
+
+struct Ticket {
+    task: String,
+    fingerprint: String,
+    binding: [u8; 32],
+    until: u64,
+    deadline: Instant,
+    keys: Vec<([u8; 16], String, Secret)>,
+}
+impl Ticket {
+    fn valid(&self) -> bool { self.until > now() && self.deadline > Instant::now() }
+}
+#[derive(Default)]
+pub(crate) struct Jobs {
+    tickets: Mutex<Vec<Ticket>>,
+    journal: Mutex<Journal>,
+}
+impl Jobs {
+    fn tickets(&self) -> MutexGuard<'_, Vec<Ticket>> {
+        self.expire();
+        self.tickets.lock().unwrap()
+    }
+    pub fn expire(&self) {
+        let mut tickets = self.tickets.lock().unwrap();
+        tickets.retain(|ticket| {
+            if ticket.valid() { return true }
+            self.record(&ticket.task, "Locked access expired", &[]);
+            false
+        });
+    }
+    pub fn clear(&self) { self.tickets().clear(); }
+    fn invalidate(&self, id: [u8;16]) {
+        self.tickets().retain(|t| {
+            let changed = t.keys.iter().any(|(k, _, _)| *k == id);
+            if changed { self.record(&t.task, "Locked access stopped after key change", &[]); }
+            !changed
+        });
+    }
+    pub fn record(&self, subject: &str, action: &str, keys: &[String]) {
+        self.journal.lock().unwrap().push(Event {
+            at: now(), subject: subject.chars().take(160).collect(), action: action.into(),
+            keys: keys.iter().take(64).map(|k| k.chars().take(64).collect()).collect(),
+        });
+    }
+    pub fn activity(&self) -> (Vec<Event>, bool) {
+        let log = self.journal.lock().unwrap();
+        (log.rows.iter().rev().cloned().collect(), log.warning)
+    }
+    pub fn task_label(&self, peer: &Peer) -> Option<String> {
+        let binding = peer.binding();
+        let tickets = self.tickets();
+        let mut matches = tickets.iter().filter(|t| t.binding == binding);
+        let first = matches.next()?;
+        matches.next().is_none().then(|| first.task.clone())
+    }
+    pub fn armed(&self) -> bool { !self.tickets().is_empty() }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Scheduled {
+    pub task: String,
+    folder: String,
+    args: String,
+    next: String,
+    last: String,
+    result: i64,
+    state: String,
+}
+#[derive(Serialize)]
+pub(crate) struct JobView {
+    task: String,
+    folder: String,
+    command: String,
+    keys: Vec<String>,
+    mapping: Mapping,
+    previous: Vec<String>,
+    next: String,
+    last: String,
+    result: i64,
+    state: String,
+    approved: bool,
+    eligible: bool,
+    until: Option<u64>,
+    fingerprint: String,
+    problem: Option<String>,
+}
+struct Plan {
+    peer: Peer,
+    mapping: Mapping,
+    names: Vec<String>,
+    binding: [u8;32],
+    fingerprint: String,
+}
+fn local_file(path: &Path) -> bool {
+    path.is_absolute() && path.to_string_lossy().as_bytes().get(1) == Some(&b':')
+        && !path.to_string_lossy().chars().any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+}
+impl Scheduled {
+    // Only review a direct script invocation. Never run a task to discover
+    // its configuration or evaluate strings from the task as shell code.
+    fn plan(&self) -> Result<Plan, String> {
+        use sha2::{Digest, Sha256};
+        let unsupported = "Only direct KeyHandoff PowerShell jobs with -NoProfile and a local -File script can be reviewed here.";
+        let folder = PathBuf::from(&self.folder);
+        if !local_file(&folder) || !folder.is_dir() { return Err("Check the task’s Start in folder.".into()) }
+        let args = self.args.as_str();
+        // The live test uses its own pipe, never the owner's default vault.
+        #[cfg(test)]
+        let args = args.strip_prefix("run --profile overnight-test-").and_then(|s| s.split_once(' '))
+            .map(|(_, tail)| format!("run {tail}")).unwrap_or_else(|| args.to_string());
+        let prefix = args.split_once(" -File ").ok_or(unsupported)?;
+        let mut words = prefix.0.split_ascii_whitespace();
+        if words.next() != Some("run") || words.next() != Some("--") { return Err(unsupported.into()) }
+        let name = words.next().ok_or(unsupported)?;
+        let flags = words.collect::<Vec<_>>();
+        if !name.eq_ignore_ascii_case("powershell.exe") ||
+            !(flags == ["-NoProfile"] || flags == ["-NoProfile", "-ExecutionPolicy", "Bypass"]) {
+            return Err(unsupported.into())
+        }
+        let path = prefix.1;
+        let script = if let Some(quoted) = path.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            quoted
+        } else if path.contains(char::is_whitespace) { return Err(unsupported.into()) } else { path };
+        let file = Path::new(script);
+        if !local_file(file) || script.contains('"') || !script.to_ascii_lowercase().ends_with(".ps1") || !file.is_file() {
+            return Err("The script must be a readable local .ps1 file.".into())
+        }
+        let program = crate::run::find_program(name).ok_or(unsupported)?;
+        let system = system_powershell();
+        if !program.as_os_str().eq_ignore_ascii_case(system.as_os_str()) { return Err("PowerShell did not resolve to the Windows system copy.".into()) }
+        let mut args: Vec<String> = flags.into_iter().map(String::from).collect();
+        args.extend(["-File".into(), script.into()]);
+        let peer = Peer { pid: 0, program, folder: Some(folder.clone()), command: Some(self.args.clone()), args, agent: None };
+        let mapping = crate::run::pointers(&folder.join(".env"));
+        let mut names: Vec<_> = mapping.values().cloned().collect();
+        names.sort();
+        names.dedup();
+        if names.is_empty() || names.len() > 64 { return Err("No usable handoff pointers found in this folder.".into()) }
+        let binding = peer.binding();
+        let mut hash = Sha256::new();
+        hash.update(serde_json::to_vec(&(&self.task, &self.folder, &self.args, &mapping, binding)).unwrap());
+        let mut contents = fs::File::open(file).map_err(|_| "Could not read the job script.")?;
+        std::io::copy(&mut contents, &mut hash).map_err(|_| "Could not verify the complete script.")?;
+        let fingerprint = hex32(&hash.finalize().into());
+        Ok(Plan { peer, names, mapping, binding, fingerprint })
+    }
+}
+
+fn system_powershell() -> PathBuf {
+    PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+}
+
+#[cfg(not(windows))]
+pub(crate) fn scheduled(_: Option<u32>) -> Result<Vec<Scheduled>, String> {
+    Err("Task discovery currently requires Windows.".into())
+}
+
+#[cfg(windows)]
+pub(crate) fn scheduled(pid: Option<u32>) -> Result<Vec<Scheduled>, String> {
+    use std::os::windows::process::CommandExt;
+    let exe = std::env::current_exe().map_err(|_| "Could not locate KeyHandoff.")?;
+    let cli = exe.parent().ok_or("Missing installation folder.")?.join(r"bin\keyhandoff.exe");
+    let shell = system_powershell();
+    let script = r#"
+$ErrorActionPreference='Stop'
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+if ($env:KH_RUNNER) {
+  $p=Get-CimInstance Win32_Process -Filter ("ProcessId="+[uint32]$env:KH_RUNNER)
+  $service=Get-CimInstance Win32_Service -Filter "Name='Schedule'"
+  if (!$p -or !$service.ProcessId -or $p.ParentProcessId -ne $service.ProcessId -or $p.ExecutablePath -ne $env:KH_CLI) {exit 3}
+}
+$rows=@(Get-ScheduledTask | ForEach-Object {
+  $t=$_
+  if ($t.Actions.Count -eq 1 -and $t.Actions[0].Execute -eq $env:KH_CLI) {
+    $a=$t.Actions[0]
+    $info=$t | Get-ScheduledTaskInfo
+    [pscustomobject]@{task=$t.TaskPath+$t.TaskName;folder=[string]$a.WorkingDirectory;args=[string]$a.Arguments;
+      next=$(if ($info.NextRunTime) {$info.NextRunTime.ToString('g')} else {''});
+      last=$(if ($info.LastRunTime.Year -gt 2000) {$info.LastRunTime.ToString('g')} else {''});
+      result=[long]$info.LastTaskResult;state=[string]$t.State}
+  }
+})
+ConvertTo-Json -Compress -InputObject $rows
+"#;
+    let output = std::process::Command::new(&shell)
+        .current_dir(shell.parent().unwrap()).creation_flags(0x08000000)
+        .env("PSModulePath", shell.parent().unwrap().join("Modules"))
+        .env("KH_CLI", cli).env("KH_RUNNER", pid.map(|p| p.to_string()).unwrap_or_default())
+        .args(["-NoLogo","-NoProfile","-NonInteractive","-Command",script])
+        .output().map_err(|_| "Could not start Windows task discovery.")?;
+    if !output.status.success() { return Err("Windows could not verify Task Scheduler or the requesting process.".into()) }
+    serde_json::from_slice(&output.stdout).map_err(|_| "Could not read the Windows task list.".into())
+}
+
+impl Handoff {
+    pub(crate) fn attach_jobs(&self, jobs: Arc<Jobs>, dir: &Path) {
+        let mut core = self.lock();
+        jobs.journal.lock().unwrap().open(dir, &core.identity);
+        jobs.tickets().retain(|ticket| ticket.keys.iter().all(|(id, name, old)| {
+            eligible(&core, *id) && core.vault.find(name) == Some(*id) &&
+            core.vault.secret(*id).is_some_and(|s| s.expose() == old.expose()) &&
+            core.approvals.iter().any(|a| a.background && a.command == Some(ticket.binding) && a.key == *id)
+        }));
+        core.jobs = jobs;
+        core.jobs.record("KeyHandoff", "Vault opened", &[]);
+    }
+    pub(crate) fn record_key_action(&self, action: &str, key: &str) {
+        let c = self.lock();
+        let name = parse_id(key).ok().and_then(|id| c.vault.items().iter().find(|i| i.id == id)).map(|i| i.label.clone());
+        c.jobs.record("Vault", action, name.as_slice());
+    }
+    pub(crate) fn known_names(&self, names: &[String]) -> Vec<String> {
+        let core = self.lock();
+        names.iter().filter_map(|n| {
+            let name = n.strip_prefix("handoff:").unwrap_or(n).trim();
+            core.vault.find(name).map(|_| name.to_string())
+        }).collect()
+    }
+    pub(crate) fn jobs(&self) -> Arc<Jobs> { self.lock().jobs.clone() }
+
+    pub(crate) fn job_views(&self, tasks: Vec<Scheduled>) -> Vec<JobView> {
+        tasks.into_iter().map(|t| {
+            let mut v = JobView {
+                task: t.task.clone(), folder: t.folder.clone(), command: String::new(), keys: vec![], mapping: Mapping::new(),
+                previous: vec![], next: t.next.clone(), last: t.last.clone(), result: t.result,
+                state: t.state.clone(), approved: false, eligible: false, until: None,
+                fingerprint: String::new(), problem: None,
+            };
+            let plan = match t.plan() { Ok(p) => p, Err(e) => {v.problem = Some(e); return v} };
+            let core = self.lock();
+            let ids = plan.names.iter().map(|name| core.vault.find(name)).collect::<Option<Vec<_>>>();
+            v.command = t.args;
+            v.keys = plan.names;
+            v.mapping = plan.mapping;
+            v.fingerprint = plan.fingerprint;
+            v.previous = core.approvals.iter().filter(|a| a.background && a.command == Some(plan.binding) &&
+                a.folder == plan.peer.folder && a.program == plan.peer.program)
+                .filter_map(|a| core.vault.items().iter().find(|i| i.id == a.key).map(|i| i.label.clone()))
+                .filter(|name| !v.keys.contains(name)).collect();
+            if let Some(ids) = ids {
+                v.approved = ids.iter().all(|id| core.approval(&plan.peer, plan.binding, *id).is_some_and(|a| a.background));
+                v.eligible = ids.iter().all(|id| eligible(&core, *id));
+            } else { v.problem = Some("A referenced key is missing from this vault.".into()); }
+            v.until = core.jobs.tickets().iter().find(|t| t.fingerprint == v.fingerprint).map(|t| t.until);
+            v
+        }).collect()
+    }
+
+    pub(crate) fn manage_job(&self, task: Scheduled, fingerprint: &str, action: &str) -> Result<(), String> {
+        let p = task.plan()?;
+        if p.fingerprint != fingerprint { return Err("The job changed. Refresh and review it again.".into()) }
+        let mut core = self.lock();
+        core.tick()?;
+        if p.peer.binding() != p.binding { return Err("The script changed. Please refresh.".into()) }
+        let ids = p.names.iter().map(|n| core.vault.find(n).ok_or("A key is missing.")).collect::<Result<Vec<_>, _>>()?;
+        let mut event_keys = p.names.clone();
+        let label = match action {
+            "approve" => {
+                core.allow(&p.peer, p.binding, &ids, true)?;
+                "Approved while unlocked"
+            }
+            "arm" => {
+                if ids.iter().any(|id| !eligible(&core, *id) || !core.approval(&p.peer, p.binding, *id).is_some_and(|a| a.background)) {
+                    return Err("Review the job first. Locked runs require permanent keys without server restrictions.".into())
+                }
+                let keys = ids.iter().zip(&p.names).map(|(&id, name)| {
+                    Ok((id, name.clone(), core.vault.secret(id).ok_or("Key no longer available.")?))
+                }).collect::<Result<Vec<_>, String>>()?;
+                let mut tickets = core.jobs.tickets();
+                tickets.retain(|x| x.task != task.task);
+                const WEEK: u64 = 7 * 86400;
+                tickets.push(Ticket { task: task.task.clone(), binding: p.binding, fingerprint: p.fingerprint,
+                    until: now() + WEEK, deadline: Instant::now() + Duration::from_secs(WEEK), keys });
+                "Allowed while locked for 7 days"
+            }
+            "pause" | "revoke" | "old" => {
+                let previous = core.approvals.clone();
+                let affected = |a: &Approval| a.command == Some(p.binding) && a.folder == p.peer.folder &&
+                    a.program == p.peer.program && (action != "old" || (a.background && !ids.contains(&a.key)));
+                event_keys = core.approvals.iter().filter(|a| affected(a)).filter_map(|a| core.vault.items().iter()
+                    .find(|i| i.id == a.key).map(|i| i.label.clone())).collect();
+                core.jobs.tickets().retain(|t| t.binding != p.binding);
+                if action == "pause" {
+                    for a in core.approvals.iter_mut().filter(|a| affected(a)) { a.background = false; }
+                } else {
+                    core.approvals.retain(|a| !affected(a));
+                }
+                if let Err(e) = core.prune_approvals() { core.approvals = previous; return Err(e) }
+                match action { "pause" => "Paused background access", "old" => "Removed earlier key approvals", _ => "Revoked command access" }
+            }
+            _ => return Err("Unknown job action.".into()),
+        };
+        core.jobs.record(&task.task, label, &event_keys);
+        Ok(())
+    }
+    fn group_id(a: &Approval) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(a.command.unwrap_or_default());
+        hash.update(a.program.as_os_str().as_encoded_bytes());
+        hash.update([0]);
+        if let Some(folder) = &a.folder { hash.update(folder.as_os_str().as_encoded_bytes()); }
+        hex32(&hash.finalize().into())
+    }
+    pub(crate) fn saved_jobs(&self) -> Vec<(String, String, String, Vec<String>)> {
+        let c = self.lock();
+        let mut rows = std::collections::BTreeMap::new();
+        for a in c.approvals.iter().filter(|a| a.background) {
+            if let (Some(_), Some(item)) = (a.command, c.vault.items().iter().find(|i| i.id == a.key)) {
+                let key = (Self::group_id(a), a.program.display().to_string(), a.folder.as_deref().map(home_relative).unwrap_or_default());
+                rows.entry(key).or_insert_with(Vec::new).push(item.label.clone());
+            }
+        }
+        rows.into_iter().map(|((id, program, folder), names)| (id,program,folder,names)).collect()
+    }
+    pub(crate) fn revoke_saved(&self, id: &str) -> Result<(), String> {
+        let mut c = self.lock();
+        let old = c.approvals.clone();
+        let affected = |a: &Approval| a.background && Self::group_id(a) == id;
+        let binding = c.approvals.iter().find(|a| affected(a)).and_then(|a| a.command).ok_or("Approval no longer present.")?;
+        let labels: Vec<_> = c.approvals.iter().filter(|a| affected(a)).filter_map(|a| c.vault.items().iter()
+            .find(|i| i.id == a.key).map(|i| i.label.clone())).collect();
+        c.jobs.tickets().retain(|t| t.binding != binding);
+        c.approvals.retain(|a| !affected(a));
+        if let Err(e) = c.prune_approvals() { c.approvals = old; return Err(e) }
+        c.jobs.record("Saved permission", "Revoked background command approval", &labels);
+        Ok(())
+    }
+}
+
+fn eligible(core: &Core, id: [u8;16]) -> bool {
+    core.vault.items().iter().any(|i| i.id == id && i.keep == Keep::Forever && i.from.is_none() && i.team.is_none() && i.hosts.is_empty() && i.ca.is_none())
+}
+
+impl Jobs {
+    pub(crate) fn stop(&self, task: &str) {
+        self.tickets().retain(|t| t.task != task);
+        self.record(task, "Stopped locked access", &[]);
+    }
+    pub(crate) fn active(&self) -> Vec<(String,u64)> {
+        self.tickets().iter().map(|t| (t.task.clone(), t.until)).collect()
+    }
+    pub(crate) fn locked_values(&self, peer: &Peer, names: &[String], mapping: &Mapping, tasks: Vec<Scheduled>) -> Result<(String,Vec<Secret>),String> {
+        let denied = "Locked. No matching active overnight approval.";
+        if peer.agent.is_some() || peer.folder.is_none() || names.is_empty() { return Err(denied.into()) }
+        let binding = peer.binding();
+        for task in tasks.into_iter().filter(|t| t.state == "Running" && peer.folder.as_ref() == Some(&PathBuf::from(&t.folder))) {
+            if !self.tickets().iter().any(|x| x.task == task.task && x.binding == binding) { continue }
+            let Ok(p) = task.plan() else { continue };
+            if p.binding != binding || peer.program != p.peer.program || peer.args != p.peer.args ||
+                p.names != names || &p.mapping != mapping { continue }
+            let tickets = self.tickets();
+            let Some(ticket) = tickets.iter().find(|x| x.valid() && x.task == task.task && x.fingerprint == p.fingerprint &&
+                x.keys.iter().map(|k| &k.1).eq(names)) else { continue };
+            return Ok((task.task, ticket.keys.iter().map(|(_,_,s)| Secret::new(s.expose().to_vec())).collect()))
+        }
+        Err(denied.into())
     }
 }

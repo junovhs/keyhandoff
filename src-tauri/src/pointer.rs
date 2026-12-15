@@ -40,6 +40,10 @@ const PREFIX: &str = "handoff:";
 
 #[derive(Deserialize)]
 struct Ask {
+    #[serde(default)]
+    report: bool,
+    #[serde(default)]
+    mapping: BTreeMap<String, String>,
     review_background: Option<Vec<String>>,
     #[serde(default)]
     names: Vec<String>,
@@ -92,6 +96,21 @@ enum Reply<'a> {
 pub fn serve(handoff: &Handoff, peer: &Peer, mut stream: Box<dyn KeyStream>) {
     let ask = read_ask(&mut *stream).ok();
     let mut run = None;
+    let jobs = handoff.jobs();
+    let audit = ask.as_ref().filter(|a| !a.names.is_empty() || a.review_background.is_some()).map(|a| {
+        let report = a.report && a.run.is_some() && is_own_executable(&peer.program);
+        let label = if report {
+            a.run.as_ref().and_then(|args| args.first()).map(|s| std::path::Path::new(s)).unwrap_or(&peer.program)
+        } else { &peer.program };
+        let origin = peer.agent.as_deref().or_else(|| peer.unattended_origin()).unwrap_or("Local");
+        let job = if report && peer.agent.is_none() && peer.unattended_origin().is_some() {
+            a.run.as_ref().and_then(|args| running(peer, args.clone()).ok()).and_then(|job| jobs.task_label(&job))
+        } else { None };
+        let subject = format!("{} · {} · #{}", origin, job.unwrap_or_else(|| label.file_name().unwrap_or_default().to_string_lossy().into_owned()), peer.pid);
+        let names = handoff.known_names(a.review_background.as_ref().unwrap_or(&a.names));
+        jobs.record(&subject, "Access requested", &names);
+        (subject, names, report, a.review_background.is_some())
+    });
     let reply = match ask {
         Some(Ask { hook: Some(token), .. }) => hook_lines(handoff, peer, &token),
         Some(Ask { swap: Some(swap), .. }) => swap_line(handoff, peer, &swap),
@@ -115,13 +134,75 @@ pub fn serve(handoff: &Handoff, peer: &Peer, mut stream: Box<dyn KeyStream>) {
         _ => reply(&Reply::Error { error: "KeyHandoff couldn't read the request.".into() }),
     };
     let sent = write_reply(&mut *stream, &reply).is_ok();
+    let granted = sent && (reply.starts_with(b"{\"values\":") || reply.starts_with(b"{\"reviewed\":true"));
     drop(reply);
+    if let Some((subject, names, report, review)) = audit {
+        let action = if !sent { "Connection lost" } else if !granted { "Access denied or unavailable" }
+            else if review { "Background approval saved" } else if run.is_some() { "Placeholders issued" } else { "Keys issued" };
+        jobs.record(&subject, action, &names);
+        if granted && report && !review {
+            if let Some(token) = run {
+                finish(&jobs, &subject, &names, &mut *stream);
+                handoff.end_run(&token);
+            } else {
+                // Waiting for exit must not keep a reference to the unlocked vault.
+                std::thread::spawn(move || finish(&jobs, &subject, &names, &mut *stream));
+            }
+            return
+        }
+    }
     if let Some(token) = run {
         // A failed reply must not leave an unreachable run alive.
         // Otherwise the run lasts as long as the runner's connection.
         let mut sink = [0u8; 64];
         while sent && matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
         handoff.end_run(&token);
+    }
+}
+
+fn finish(jobs: &crate::core::Jobs, subject: &str, names: &[String], stream: &mut dyn KeyStream) {
+    let mut bytes = [0;4];
+    let result = if stream.read_exact(&mut bytes).is_ok() {
+        match i32::from_le_bytes(bytes) {
+            0 => "Finished · exit 0".to_string(),
+            code => format!("Failed · exit {code}"),
+        }
+    } else { "Outcome unknown · runner disconnected".into() };
+    jobs.record(subject, &result, names);
+}
+
+/// The locked listener deliberately has no Handoff, Store, master key or
+/// fallback to interactive approvals. Only the installed CLI can ask.
+#[cfg(windows)]
+pub(crate) fn serve_locked(jobs: &crate::core::Jobs, runner: &Peer, mut stream: Box<dyn KeyStream>) {
+    let result = (|| -> Result<_, String> {
+        let denied = "No matching overnight access. Review this job in Automations.";
+        if runner.pid == 0 || runner.agent.is_some() || crate::os::agent(runner.pid).is_some() { return Err(denied.into()) }
+        let ask = read_ask(&mut *stream).map_err(|_| denied)?;
+        if !ask.report || ask.placeholders || ask.hook.is_some() || ask.swap.is_some() || ask.alert.is_some() ||
+            ask.review_background.is_some() || ask.names.is_empty() || ask.names.len() > MAX_NAMES { return Err(denied.into()) }
+        let peer = running(runner, ask.run.ok_or(denied)?)?;
+        let tasks = crate::core::scheduled(Some(runner.pid))?;
+        let (task, secrets) = jobs.locked_values(&peer, &ask.names, &ask.mapping, tasks)?;
+        let mut values = BTreeMap::new();
+        for (name, secret) in ask.names.iter().zip(&secrets) {
+            values.insert(name.as_str(), std::str::from_utf8(secret.expose()).map_err(|_| denied)?);
+        }
+        let bytes = reply(&Reply::Values { values, hook: None });
+        Ok((task, ask.names, bytes))
+    })();
+    match result {
+        Ok((task, names, reply)) => {
+            let sent = write_reply(&mut *stream, &reply).is_ok();
+            drop(reply);
+            let subject = format!("{task} · #{}", runner.pid);
+            jobs.record(&subject, if sent { "Keys issued while locked" } else { "Connection lost" }, &names);
+            if sent { finish(jobs, &subject, &names, &mut *stream); }
+        }
+        Err(e) => {
+            jobs.record("Locked vault", "Request refused · no verified match", &[]);
+            refuse(stream, &e);
+        }
     }
 }
 
