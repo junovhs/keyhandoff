@@ -7,6 +7,15 @@ export type Release = { date: string; title: string; notes: string[] };
 
 export const HISTORY: Release[] = [
   {
+    date: "2026-12-15",
+    title: "Automations and Activity",
+    notes: [
+      "Open Automations to review supported Windows tasks, see their next run and pause or revoke access. Nothing runs during review.",
+      "Allow selected keys while locked for up to seven days. Stay signed in and keep KeyHandoff running. Quitting ends this access.",
+      "Open Activity to search recent key requests, decisions and exit results. An exit code of zero means the program reported success.",
+    ],
+  },
+  {
     date: "2026-11-25",
     title: "Background jobs",
     notes: [

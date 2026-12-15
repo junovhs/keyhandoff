@@ -1,10 +1,23 @@
 # Changelog
 
-Each version's notes become its GitHub Release. To release, set `version` in
+Each version's notes become its GitHub Release. To prepare a draft, set `version` in
 `src-tauri/Cargo.toml` and add its section here; the release workflow builds and
-publishes it once both are on `main`.
+creates a draft once both are on `main`.
 
 ## [Unreleased]
+
+## [0.4.0] - 2026-12-15
+
+- **Automations.** Review scheduled PowerShell jobs on Windows, see the next
+  run and previous result, and approve, pause or revoke access from the app.
+  Remove older approvals even after the command or schedule has changed.
+- **Allow while locked.** Confirm with your vault passphrase to keep only
+  the selected keys available for a matching scheduled job for seven days
+  or until KeyHandoff quits. Existing approvals stay unchanged. This
+  requires Ask to unlock and eligible personal keys.
+- **Activity.** Search up to 1,000 encrypted local events. See key requests,
+  approval decisions, locked runs and program exit results separately.
+  History starts with this version. It cannot prove that a report arrived.
 
 ## [0.3.2] - 2026-12-15
 
