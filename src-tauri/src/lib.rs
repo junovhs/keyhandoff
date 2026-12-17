@@ -756,8 +756,7 @@ pub fn run() {
             let serving_jobs = jobs.clone();
             let serve: os::ServeKeys = Arc::new(move |peer, stream| {
                 if serving.current().is_none() {
-                    #[cfg(windows)]
-                    if serving_jobs.armed() && peer.unattended_origin().is_some() {
+                    if os::SUPPORTS_LOCKED_JOBS && serving_jobs.armed() && peer.unattended_origin().is_some() {
                         return pointer::serve_locked(&serving_jobs, &peer, stream);
                     }
                     if let Some(main) = asking.get_webview_window(MAIN) {

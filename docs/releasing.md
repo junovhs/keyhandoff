@@ -4,8 +4,8 @@ Installed copies install any update signed with the updater key, so that key dec
 
 ## A release, step by step
 
-1. **Bump and describe.** Set `version` in `src-tauri/Cargo.toml` and add its section to `CHANGELOG.md`, then land both on `main`.
-2. **CI drafts it.** The `release` workflow builds the Windows installer, the `.deb` and the AppImage, and creates a **draft** release with them and `SHA256SUMS`. A draft has no tag. Installed copies and the website can't see it. The `draft` step's log prints the hashes.
+1. **Bump and describe.** Set the version in the desktop Cargo manifest, refresh the matching package in its lockfile and add the release section to the changelog. Run the locked tests and land the changes on main.
+2. **CI drafts it.** The `release` workflow builds the Windows installer, the Linux `.deb` and AppImage, and the universal macOS disk image and app archive, and creates a **draft** release with them and `SHA256SUMS`. A draft has no tag. Installed copies and the website can't see it. The `draft` step's log prints the hashes.
 3. **Sign it on your machine.** Make the offline key available for this signing run. From a trusted checkout of `main`, supply its local path as shown below.
 
    ```bash
@@ -22,7 +22,7 @@ Installed copies install any update signed with the updater key, so that key dec
    - uploads the signatures and `latest.json`.
 4. **Publish.** The script asks `Publish v0.2.0 to everyone now?`. Answering `y` publishes the release. That creates the tag, the script deploys the website from your computer so its download links follow (`scripts/deploy-site.sh`), and installed copies take it **48 hours after you signed it** (SR-14). That window is for noticing a release you didn't make: GitHub emails you about every release, so pull any you don't recognise. There's no way to skip the wait yet, so even an urgent fix takes two days to reach installed copies; new downloads from the website get it at once. Any other answer leaves a signed draft; publish it later with `gh release edit v0.2.0 --draft=false --latest`.
 
-**Publishing before you can sign.** If the signing key isn't available, you can publish the draft from its GitHub page (**Publish release**). New downloads work at once; installed copies don't see the release yet, because it has no `latest.json`. When you have the key, run `scripts/sign-release.sh VERSION` as usual: it accepts the published release, compares hashes the same way (so still check them against the `draft` step's log), uploads the signatures and `latest.json`, and deploys the website. The 48-hour wait for installed copies starts then.
+**Publishing before you can sign.** If the signing key isn't available, you can publish the draft from its GitHub page (**Publish release**). Verify all five package hashes against the draft job log, then deploy the website from main and check the live downloads. Installed copies do not see the update yet, because it has no `latest.json`. When you have the key, run `scripts/sign-release.sh VERSION` as usual: it accepts the published release, compares hashes the same way (so still check them against the `draft` step's log), uploads the signatures and `latest.json`, and deploys the website. The 48-hour wait for installed copies starts then.
 5. **Take the key offline again**, even if signing failed. Remove temporary copies and disconnect any signing media.
 
 The script needs `gh` (signed in), `git`, `jq`, `node`, `npx` and `sha256sum`. Git Bash on Windows has all of them once `gh` and Node are installed.

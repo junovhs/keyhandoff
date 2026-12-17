@@ -25,7 +25,7 @@ pub fn assignments(text: &str) -> Result<Vec<Entry>, String> {
         }
         if raw.trim().is_empty() || raw.trim_start().starts_with('#') { continue; }
         let (var, value) = parse(raw).ok_or_else(|| format!("Check line {} of the environment file. Use one complete assignment per line.", line + 1))?;
-        let key = if cfg!(windows) { var.to_ascii_uppercase() } else { var.to_owned() };
+        let key = crate::os::environment_name(var);
         if let Some(first) = seen.insert(key, line + 1) {
             return Err(format!("Variable on lines {first} and {} is repeated. Keep just one assignment.", line + 1));
         }

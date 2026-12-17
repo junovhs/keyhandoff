@@ -13,6 +13,13 @@ use std::path::PathBuf;
 use keyhandoff_seal::Secret;
 use zeroize::Zeroizing;
 
+/// Only Windows verifies a scheduled task while the vault is locked.
+pub(crate) const SUPPORTS_LOCKED_JOBS: bool = cfg!(windows);
+
+pub(crate) fn environment_name(name: &str) -> String {
+    if cfg!(windows) { name.to_ascii_uppercase() } else { name.to_owned() }
+}
+
 // The process-tree rules, shared; each OS answers questions about one process.
 #[cfg_attr(not(any(target_os = "linux", windows, target_os = "macos")), allow(dead_code))]
 mod tree;

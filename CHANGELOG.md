@@ -6,6 +6,26 @@ creates a draft once both are on `main`.
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-17
+
+- **Import without leaving old values behind.** Repeated variables and
+  incomplete quotes stop the import before it changes the file. Correct
+  the indicated lines and try again. Existing files are not rescanned
+  automatically. Check older imports for duplicate or multiline entries.
+- **Catch configuration mistakes before a job starts.** The runner and
+  both loaders reject ambiguous assignments and unreadable explicit files.
+  An absent default .env is still fine for environment-only projects.
+- **Know when output is lost.** The runner now reports a failure if a
+  successful command's output cannot be delivered. Check the destination
+  before retrying a job that may already have run.
+- **Protected runs** stop on incomplete provider keys without hanging,
+  sending the real value instead or consuming a one-time key.
+- Large vaults open more efficiently. Existing key IDs and approvals stay
+  in place. Updated cryptography, JSON, URL and frontend dependencies.
+- **Coming from 0.3.1?** Open Automations on Windows to review scheduled
+  PowerShell jobs. Activity separates key requests from command results.
+  Locked access needs a separate decision. See the manual before enabling it.
+
 ## [0.4.2] - 2026-12-15
 
 - **Find Allow while locked.** Approved Windows jobs now keep this control

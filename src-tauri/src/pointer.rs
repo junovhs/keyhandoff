@@ -173,7 +173,6 @@ fn finish(jobs: &crate::core::Jobs, subject: &str, names: &[String], stream: &mu
 
 /// The locked listener deliberately has no Handoff, Store, master key or
 /// fallback to interactive approvals. Only the installed CLI can ask.
-#[cfg(windows)]
 pub(crate) fn serve_locked(jobs: &crate::core::Jobs, runner: &Peer, mut stream: Box<dyn KeyStream>) {
     let result = (|| -> Result<_, String> {
         let denied = "No matching overnight access. Review this job in Automations.";
