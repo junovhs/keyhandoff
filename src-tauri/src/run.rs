@@ -411,7 +411,11 @@ pub(crate) mod tests {
             }
         };
         std::fs::write(&out_path, &*out.0.lock().unwrap()).unwrap();
-        std::fs::write(out_path.with_extension("code"), code.to_string()).unwrap();
+        // The parent treats the existence of .code as the completion signal.
+        // Publish it only after the entire exit code has been written and closed.
+        let pending = out_path.with_extension("code.tmp");
+        std::fs::write(&pending, code.to_string()).unwrap();
+        std::fs::rename(pending, out_path.with_extension("code")).unwrap();
     }
 
     /// Start `keyhandoff run` (this binary, as above) in `folder`, detached
