@@ -1043,3 +1043,15 @@ html.js .rv.in { opacity: 1; transform: none; }
 }
 .big-q .pearl-text { display: block; margin-top: .12em; }
 @media (min-width: 900px) { .big-q .pearl-text { white-space: nowrap; } }
+
+/* Keep the traveling key behind the report, and clip the rotated layers on phones. */
+#automations { position: relative; z-index: 7; background: var(--ground); }
+@media (max-width: 640px) {
+  .cutaway { overflow-x: clip; }
+  .limits a { white-space: normal; }
+}
+
+@media (max-width: 360px) {
+  .nav-in { gap: 8px; }
+  .nav-in .btn.small { display: none; }
+}

@@ -31,17 +31,18 @@ export const reference: DocReference = {
           id: "py-load",
           title: "Python: load()",
           badge: "py",
-          signature: "keyhandoff_env.load(path=\".env\", profile=None) -> list[str]",
+          signature: "keyhandoff_env.load(path=None, profile=None, mask=True) -> list[str]",
           question: "How does the KeyHandoff Python loader work?",
           answer: "keyhandoff_env.load() finds every handoff: pointer in the environment and in the .env file, asks the running KeyHandoff app for all of them in one request, and sets the variables in os.environ for this process. It returns the names it set.",
           guide: "loaders",
           blocks: [
             { kind: "p", text: "Copy [keyhandoff_env.py](" + GITHUB + "/blob/main/loaders/keyhandoff_env.py) next to your script. It uses the standard library only. Call it once at startup, after `load_dotenv()` if you use python-dotenv." },
-            { kind: "p", text: "**Which value wins:** a variable already set to a real value is left alone. A variable set to a `handoff:` pointer, in the environment or in `.env`, is filled. A pointer in `.env` is used only when the variable isn't set, or is itself a pointer. The file itself still holds the pointer, so code that reads `.env` directly gets `handoff:…`: see [Code that reads .env itself](#reads-env-file)." },
+            { kind: "p", text: "**Precedence.** An existing variable wins, including an inherited `handoff:` pointer. Only absent variables use the file. The loader delivers real values. Read the process environment after loading. [Code that reads .env itself](#reads-env-file) will see pointer text." },
           ],
           fields: [
             { title: "Parameters", fields: [
-              { name: "path", type: "str", default: "\".env\"", description: "The .env file to read pointers from. A missing file isn't an error; only pointers already in the environment are used." },
+              { name: "path", type: "str | None", default: "None", description: "An omitted path tries .env and tolerates its absence. An explicitly supplied path must be readable UTF-8." },
+              { name: "mask", type: "bool", default: "True", description: "Mask known values in program output. Files and network requests are outside this protection." },
               { name: "profile", type: "str | None", default: "None", description: "The KeyHandoff profile to ask. `None` uses `KEYHANDOFF_PROFILE`, then `default`." },
             ] },
             { title: "Returns", fields: [
@@ -72,7 +73,7 @@ export const reference: DocReference = {
           id: "js-load",
           title: "Node.js: load()",
           badge: "js",
-          signature: "await load(path = \".env\", profile = undefined): Promise<string[]>",
+          signature: "await load(path = undefined, profile = undefined, { mask = true } = {}): Promise<string[]>",
           question: "How does the KeyHandoff Node.js loader work?",
           answer: "The KeyHandoff Node.js loader's load() reads handoff: pointers from process.env and the .env file, asks the running app for all of them at once, and sets them in process.env. It resolves to the names it set and has no dependencies.",
           guide: "loaders",
@@ -81,7 +82,8 @@ export const reference: DocReference = {
           ],
           fields: [
             { title: "Parameters", fields: [
-              { name: "path", type: "string", default: "\".env\"", description: "The .env file to read. A missing file isn't an error." },
+              { name: "path", type: "string | undefined", default: "undefined", description: "An omitted path tries .env and tolerates its absence. An explicitly supplied path must be readable UTF-8." },
+              { name: "options.mask", type: "boolean", default: "true", description: "Mask known values in program output." },
               { name: "profile", type: "string | undefined", default: "undefined", description: "The profile to ask; falls back to `KEYHANDOFF_PROFILE`, then `default`." },
             ] },
             { title: "Returns", fields: [
@@ -111,7 +113,9 @@ export const reference: DocReference = {
           blocks: [
             { kind: "list", items: [
               "Blank lines and lines starting with `#` are skipped; an `export ` prefix is allowed.",
-              "A value in matching single or double quotes is unquoted. Otherwise ` #` starts an inline comment.",
+               "Use UTF-8 without a byte order mark. Keep one assignment per line. Names use ASCII letters, digits and underscores. Repeated names fail before any request, including case variants on Windows.",
+              "Matching single or double quotes are removed. A trailing comment can follow a closing quote. In an unquoted value, a space followed by # starts a comment. Multiline values and line continuations are unsupported.",
+              "The process environment wins, including pointers. Explicit missing files and empty pointer targets stop the request.",
               "Key names are unique in a vault, so a pointer always means one key. **Copy .env line** on a key's row writes a correct line for you.",
               "A pointer can also come from the environment itself, for example set by a process manager.",
             ] },
@@ -207,16 +211,16 @@ export const reference: DocReference = {
           id: "socket-caller",
           title: "Who is asking",
           badge: "os",
-          signature: "(program path, working folder, key) → allowed",
+          signature: "(program, command, folder, key, context) → decision",
           question: "How does KeyHandoff know which program is asking for a key?",
-          answer: "KeyHandoff asks the operating system for the connecting process, then reads its executable path and working folder. An approval is that program path, that folder and one key; the command line is shown only so a person recognises the script.",
+          answer: "KeyHandoff checks the caller and working directory. Lasting approvals are scoped to the command, its arguments, identified files, folder and keys. Background use needs separate approval. Agent requests cannot reuse a lasting grant.",
           blocks: [
             { kind: "table", head: ["", "Linux", "Windows"], rows: [
               ["Process", "`SO_PEERCRED` on the socket", "`GetNamedPipeClientProcessId`"],
               ["Program", "`/proc/<pid>/exe`", "The process image path"],
               ["Folder", "`/proc/<pid>/cwd`", "The current directory in the process's PEB"],
             ] },
-            { kind: "callout", tone: "warn", text: "An approval is a decision, not a lock: any program running as you can start the same interpreter in the same folder and match it." },
+            { kind: "callout", tone: "warn", text: "Another process can invoke the same approved command. Review imported modules and other inputs too. Changing a dependency may change behavior without changing the reviewed script." },
           ],
           code: [
             { title: "What the window shows", samples: [{ label: "Prompt", language: "text", code: "python3 wants Dialpad\n\n  /usr/bin/python3\n  python3 dialpad_report.py\n  ~/code/report-bot\n\n[ Deny ]  [ Just once ]  [ Always allow ]\n" }] },
@@ -232,13 +236,16 @@ export const reference: DocReference = {
           id: "cli",
           title: "keyhandoff",
           badge: "cli",
-          signature: "keyhandoff [--profile NAME] [FILE...]",
+          signature: "keyhandoff run [--review-background] [--profile NAME] [--env FILE] -- COMMAND [ARGS...]",
           question: "What are KeyHandoff's command-line options?",
-          answer: "keyhandoff takes an optional --profile NAME and any number of .handoff files to open. If KeyHandoff is already running for that profile, the files go to the running window instead of starting a second copy.",
+          answer: "Use keyhandoff run to start a program with resolved pointers. The desktop app also accepts a profile and .handoff files. A running instance for that profile receives the files.",
           guide: "install",
           fields: [
             { title: "Options", fields: [
-              { name: "--profile NAME", type: "a-z 0-9 - _, 1 to 32", default: "default", description: "Which identity and vault to use. `--profile=NAME` works too. Each profile is a separate person to everyone else." },
+              { name: "run --review-background", type: "flag", description: "Review background access without launching the command or releasing keys. Keep the scheduled command unchanged." },
+              { name: "run --env FILE", type: "path", description: "Read the selected file in addition to inherited pointers. An explicitly named file must be readable. The implicit .env may be absent." },
+              { name: "--automations", type: "desktop flag", description: "Open the Automations view for scheduled Windows tasks." },
+              { name: "--profile NAME", type: "profile name", default: "default", description: "Use the matching identity and vault. For run, pass the name as the following argument." },
               { name: "FILE", type: "path", description: "Cards and sealed key files to open. Double-clicking a `.handoff` file passes it here." },
             ] },
             { title: "Environment", fields: [
@@ -247,7 +254,8 @@ export const reference: DocReference = {
             ] },
           ],
           errors: [
-            { code: "exit 2", description: "A bad argument, such as `--profile` without a name or a name with other characters." },
+            { code: "exit 1", description: "Runner failure, including output loss after a successful command. Check the destination before retrying. A failed child can also return its own nonzero status." },
+            { code: "exit 2", description: "Runner usage error, including missing arguments." },
           ],
           code: [
             { title: "Examples", samples: [{ label: "Shell", language: "sh", code: "keyhandoff                          # the default profile\nkeyhandoff --profile ben            # a second identity\nKEYHANDOFF_PROFILE=ben keyhandoff\nkeyhandoff \"Key for Ann.handoff\"    # open a file\n" }] },
@@ -268,9 +276,11 @@ export const reference: DocReference = {
               ["pending.bin", "The one-time locks of your cards, until used."],
               ["vault.bin", "Kept keys, each sealed again on its own."],
               ["contacts.bin, teams.bin, approvals.bin", "People, teams and allowed programs."],
-              ["settings.json", "Plain JSON, no secrets."],
+              ["activity-v1.bin", "Encrypted recent local activity."],
+              ["overnight-v1.bin", "Machine-specific locked job permissions, excluded from backups."],
+              ["settings.json", "Local preferences and profile metadata."],
             ] },
-            { kind: "p", text: "Back up the whole folder together; the files only open with the passphrase or recovery code. See [key storage](" + GITHUB + "/blob/main/docs/sealing-format.md#device-key-storage) for the layouts." },
+            { kind: "p", text: "Use **Save a backup** in Security and store your recovery code separately. A live profile contains machine-specific files. See [Backup and restore](#backup). See [key storage](" + GITHUB + "/blob/main/docs/sealing-format.md#device-key-storage) for the layouts." },
           ],
           fields: [
             { title: "settings.json", fields: [

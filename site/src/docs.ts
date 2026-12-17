@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { defineDocs, defineFacts } from "dopedocs";
 import { reference } from "./reference-docs.ts";
 
@@ -9,8 +10,23 @@ const STRANGE_SYSTEMS = `<svg viewBox="0 0 505 474" xmlns="http://www.w3.org/200
 </svg>`;
 
 const GITHUB = "https://github.com/junovhs/keyhandoff";
-const REVIEWED = "2026-10-31";
+const REVIEWED = "2026-12-17";
+const manifest = readFileSync(new URL("../../src-tauri/Cargo.toml", import.meta.url), "utf8");
+const version = manifest.match(/^version\s*=\s*"(\d+\.\d+\.\d+)"/m)?.[1];
+if (!version) throw new Error("No desktop version for the KeyHandoff manual");
 
+// Derive numeric product facts at build time. Fail closed if a constant
+// changes representation so the manual cannot silently keep an old value.
+const rust = (file: string) => readFileSync(new URL("../../src-tauri/src/" + file, import.meta.url), "utf8");
+const core = rust("core.rs");
+const slots = rust("slots.rs");
+function setting(source: string, name: string) {
+  const line = source.split("\n").find((s) => s.includes("const " + name + ":"));
+  const match = line?.match(/=\s*(?:Duration::from_secs\()?(\d+)\)?;/);
+  if (!match) throw new Error("Check the manual against " + name);
+  return Number(match[1]);
+}
+const wait = setting(rust("lib.rs"), "UNLOCK_WAIT");
 export const docs = defineDocs({
   entity: {
     name: "KeyHandoff",
@@ -18,20 +34,20 @@ export const docs = defineDocs({
     legalName: "Strange Systems",
     notToBeConfusedWith: ["Other products and services named KeyHandoff or Key Handoff"],
   },
-  identity: { name: "KeyHandoff", version: "0.1", channel: "Pre-release", maker: { name: "Strange Systems", href: "#strange-systems" } },
+  identity: { name: "KeyHandoff", version, channel: "Pre-release", maker: { name: "Strange Systems", href: "#strange-systems" } },
   title: "User manual",
-  lead: "Hand off API keys without exposing them. This is the user manual; the developer reference and the articles are a click away.",
+  lead: "Keep API keys on your computer, share them with teammates and control which programs can use them.",
   facts: defineFacts({
     platforms: { value: "Windows, macOS 10.15 or later, and Linux (X11)", reviewed: REVIEWED },
-    status: { value: "pre-release and has not had a security audit", reviewed: REVIEWED },
-    network: { value: "no servers, accounts or telemetry; its only network request checks for a signed update", reviewed: REVIEWED },
-    cardLocks: { value: "12", reviewed: REVIEWED },
+    status: { value: "pre-release software and has not had an independent security audit", reviewed: REVIEWED },
+    network: { value: "no hosted vault, accounts or telemetry. It checks GitHub for updates and can use the local network for Nearby sharing", reviewed: REVIEWED },
+    cardLocks: { value: String(setting(core, "CARD_LOCKS")), reviewed: REVIEWED },
     cardLife: { value: "180 days", reviewed: REVIEWED },
-    safeCopyTime: { value: "60 seconds", reviewed: REVIEWED },
-    programWait: { value: "60 seconds", reviewed: REVIEWED },
-    unlockWait: { value: "two minutes", reviewed: REVIEWED },
-    minPassphrase: { value: "12 characters", reviewed: REVIEWED },
-    minPin: { value: "4 characters", reviewed: REVIEWED },
+    safeCopyTime: { value: setting(core, "ARM_TIMEOUT") + " seconds", reviewed: REVIEWED },
+    programWait: { value: setting(core, "PROGRAM_TIMEOUT") + " seconds", reviewed: REVIEWED },
+    unlockWait: { value: wait % 60 === 0 ? wait / 60 + " minutes" : wait + " seconds", reviewed: REVIEWED },
+    minPassphrase: { value: setting(slots, "MIN_PASSPHRASE") + " characters", reviewed: REVIEWED },
+    minPin: { value: setting(slots, "MIN_PIN") + " characters", reviewed: REVIEWED },
     suggested: { value: "five random words from the EFF long list, about 64 bits", reviewed: REVIEWED },
   }),
   sections: [
@@ -43,18 +59,20 @@ export const docs = defineDocs({
         id: "user-manual",
         title: "User manual",
         question: "How do I use KeyHandoff?",
-        answer: "KeyHandoff's user manual covers installing it, choosing a passphrase, sharing your card, sending and keeping keys, teams, using keys in code through .env pointers, and locking.",
+        answer: "Start with a test key. Import a project, approve one command, then review requests in Activity. On Windows, Automations also lets you manage scheduled PowerShell jobs.",
         blocks: [
           { kind: "callout", tone: "warn", text: "KeyHandoff is {fact:status}. Use it with test keys for now." },
           {
             kind: "cards",
             items: [
-              { title: "Getting started", text: "What KeyHandoff is, how to build it, and the first start.", href: "#what-is-it", label: "Start" },
-              { title: "Sharing keys", text: "Sending a key, keeping one, teammates and teams.", href: "#how-it-works", label: "Share" },
-              { title: "Your keys", text: "Adding your own keys, Safe Copy, and keep times.", href: "#add-a-key", label: "Keep" },
-              { title: "Keys in your code", text: "Pointers in .env, the loaders, and allowing programs.", href: "#env-pointers", label: "Code" },
-              { title: "Locking", text: "The passphrase, a TPM PIN, and remembering.", href: "#locking", label: "Lock" },
-              { title: "Help", text: "When something goes wrong, and what KeyHandoff can't do.", href: "#troubleshooting", label: "Help" },
+              { title: "Getting started", text: "What KeyHandoff is, how to build it, and the first start.", href: "/docs/what-is-it/", label: "Start" },
+              { title: "Sharing keys", text: "Sending a key, keeping one, teammates and teams.", href: "/docs/how-it-works/", label: "Share" },
+              { title: "Your keys", text: "Adding your own keys, Safe Copy, and keep times.", href: "/docs/add-a-key/", label: "Keep" },
+              { title: "Keys in your code", text: "Pointers in .env, the loaders, and allowing programs.", href: "/docs/env-pointers/", label: "Code" },
+              { title: "Scheduled jobs", text: "Review a job without running it and control locked access.", href: "/docs/automations/", label: "Automate" },
+              { title: "Activity", text: "Check who asked, what was approved and how a run ended.", href: "/docs/activity/", label: "Review" },
+              { title: "Locking", text: "Passphrases, PINs and remembering this computer.", href: "/docs/locking/", label: "Lock" },
+              { title: "Help", text: "When something goes wrong, and what KeyHandoff can't do.", href: "/docs/troubleshooting/", label: "Help" },
             ],
           },
         ],
@@ -89,21 +107,23 @@ export const docs = defineDocs({
               id: "install",
               title: "Install",
               question: "How do I install KeyHandoff?",
-              answer: "Download KeyHandoff from keyhandoff.dev: a Windows installer, a .dmg for macOS (from 0.3.1), or a .deb or AppImage for Linux (X11). Installed copies update themselves with signed updates.",
+              answer: "Get the Windows installer, universal macOS disk image or Linux package from the download section. If no signed update is available in the app, install the latest verified download over the existing app.",
               keywords: ["install", "build", "download", "update"],
               blocks: [
                 { kind: "p", text: "Get the latest version from the [download section](https://keyhandoff.dev/#download) on the home page or from [GitHub releases](" + GITHUB + "/releases). KeyHandoff runs on {fact:platforms}." },
                 {
                   kind: "steps",
                   items: [
-                    { title: "Windows 10 or 11", text: "Run `keyhandoff-…-windows-x64-setup.exe`. It installs for you only, without asking for admin rights. It isn't code-signed yet, so SmartScreen may ask: choose **More info**, then **Run anyway**." },
+                    { title: "Windows 10 or 11", text: "Save the x64 installer from the release page. Compare its `Get-FileHash` SHA-256 result with the matching line in SHA256SUMS. This build lacks Windows publisher signing. If the source or hash is unexpected, stop. Close KeyHandoff before upgrading and keep the same installation folder." },
                     { title: "macOS 10.15 or later", text: "Open `keyhandoff-…-macos-universal.dmg` and drag KeyHandoff to Applications. One app runs on Intel and Apple silicon Macs. The Mac app is new (beta) and isn't notarized yet, so macOS stops it the first time: open it once, then choose **System Settings → Privacy & Security → Open Anyway** (on macOS 14 or earlier, right-click it in Applications and choose **Open** instead)." },
                     { title: "Ubuntu, Debian and friends", text: "Run `sudo apt install ./keyhandoff-…-linux-amd64.deb`. It needs WebKitGTK 4.1, which apt installs with it." },
                     { title: "Other Linux", text: "Make `keyhandoff-…-linux-x86_64.AppImage` executable (`chmod +x`) and run it. KeyHandoff needs X11; Wayland isn't supported yet." },
                   ],
                 },
                 { kind: "p", text: "Double-clicking a `.handoff` file opens it in KeyHandoff with the Windows installer, the .deb and the Mac app. Check a download against the release's `SHA256SUMS` if you like." },
-                { kind: "p", text: "**Updates:** KeyHandoff checks for a new version when it starts and every six hours, and installs only updates signed with its release key. While it's locked, it installs and restarts on its own. While it's open, **Restart to update** appears in the title bar. A .deb never installs on its own, because installing it asks for your password: use Restart to update. The check is KeyHandoff's only network request." },
+                { kind: "p", text: "**Upgrading.** Keep your recovery code and [make a backup](#backup) first. Do not delete the profile. After upgrading, open the same profile and unlock it once before scheduled jobs run. Update any copies of the Python or Node.js loaders in your projects separately." },
+                { kind: "p", text: "**Automatic updates.** KeyHandoff checks GitHub at startup and every six hours. Manual downloads may appear first. The updater requires a published update manifest and a valid package signature and waits at least 48 hours after signing. A .deb installation requires confirmation." },
+                { kind: "p", text: "**Firewall prompts.** A network permission prompt is separate from installation and key approvals. Nearby uses the local network. If you do not use Nearby, you can decline inbound access. Do not grant public network access just to use the local vault." },
                 { kind: "p", text: "**From source:** install [Rust](https://rustup.rs), [Node.js](https://nodejs.org) and the [Tauri prerequisites](https://tauri.app/start/prerequisites/), then run the commands below. A copy built from source never checks for updates." },
                 { kind: "code", language: "sh", code: "git clone " + GITHUB + "\ncd keyhandoff\nnpm install\nnpm run tauri dev                     # run it\nnpm run tauri build -- --no-bundle    # just the binary\n" },
               ],
@@ -263,7 +283,9 @@ export const docs = defineDocs({
               keywords: ["import", "dotenv", ".env", "migrate", "move keys"],
               blocks: [
                 { kind: "compare", before: { title: ".env before", text: "`DIALPAD_API_KEY=dp_7Qm2vX9kLw4Tz`" }, after: { title: ".env after Import", text: "`DIALPAD_API_KEY=handoff:DIALPAD_API_KEY`" } },
-                { kind: "p", text: "The window lists the file's variables by name only. The ones that look like keys start ticked. A value you already keep is tagged with its name, and its line points at that key instead of saving it twice. Lines you leave unticked, comments and blank lines stay exactly as they were." },
+                { kind: "p", text: "Review the selected variable names. An existing matching value reuses its kept key. Unticked lines stay intact. A trailing comment on a replaced assignment is removed with that assignment." },
+                { kind: "p", text: "Use UTF-8 without a byte order mark. Keep one complete assignment per line. Remove duplicates, including empty or exported overrides. On Windows, case variants count as the same name. Multiline values are unsupported. Fix flagged lines and reopen the file if it changed during review." },
+                { kind: "callout", tone: "warn", text: "Imported with an older version? Check locally for leftover duplicate assignments and fragments of multiline values. Upgrading does not rewrite old project files. Rotate a value if it reached someone who should not have it." },
                 { kind: "p", text: "Your programs then get the keys from their environment, through `keyhandoff run` or a loader. Code that reads the value straight from the file gets the pointer instead: see [Code that reads .env itself](#reads-env-file)." },
                 { kind: "callout", tone: "warn", text: "Old copies of the file still hold the keys: git history, backups, your editor's undo. If a key was ever committed, rotate it with the provider and click **Replace**." },
               ],
@@ -326,6 +348,7 @@ export const docs = defineDocs({
               question: "How does my program get a key from KeyHandoff?",
               answer: "Copy KeyHandoff's loader file next to your script and call it once at startup: keyhandoff_env.load() in Python, await load() in Node.js. It fills every handoff: pointer in the environment; your code reads os.environ or process.env as before.",
               blocks: [
+                { kind: "p", text: "Replace older loader copies in your project when updating. Both loaders put real values into the process environment. A variable already present there wins, including a pointer. A missing default .env is optional. If you pass a path, the file must be readable." },
                 {
                   kind: "tabs",
                   label: "Language",
@@ -352,17 +375,18 @@ export const docs = defineDocs({
               id: "keyhandoff-run",
               title: "keyhandoff run",
               question: "How do I give a key to a program without changing its code?",
-              answer: "Start it with keyhandoff run, as in keyhandoff run -- python report.py. KeyHandoff fills the handoff: pointers in .env and the environment, starts the command with the keys, and hides any key it prints.",
+              answer: "Run keyhandoff run -- python report.py to resolve project and inherited pointers. Review the command, working folder and every requested key. Only approve programs you trust.",
               keywords: ["run", "cli", "command", "any language", "op run", "doppler run"],
               blocks: [
                 { kind: "code", language: "sh", code: "keyhandoff run -- python report.py\nkeyhandoff run -- npm test\nkeyhandoff run --profile work -- node server.js\n" },
-                { kind: "p", text: "On Windows the installer puts the `keyhandoff` command on your PATH, so it works in any new terminal: cmd, PowerShell or Git Bash." },
+                { kind: "p", text: "An optional `--env FILE` goes before `--`. An unreadable explicit file stops the run. An absent default .env is fine. Existing environment variables win, even if they are pointers. The runner asks for every distinct matching key. Use a clean environment and a dedicated file for a job that needs fewer keys." },
+                { kind: "p", text: "On Windows the installer puts `keyhandoff` on PATH. Open a new terminal after installing." },
                 { kind: "p", text: "On macOS, KeyHandoff links the `keyhandoff` command into `/usr/local/bin` when it can write there. On a Mac without that folder (no Homebrew), run `sudo mkdir -p /usr/local/bin && sudo ln -sf /Applications/KeyHandoff.app/Contents/MacOS/keyhandoff /usr/local/bin/keyhandoff` once." },
                 { kind: "p", text: "It works for any language and any tool: nothing in your project needs to change beyond the `.env` pointers. The approval is for that exact command: the program, its arguments, and the contents of the files it names. Edit the script, or run something else with the same interpreter, and KeyHandoff asks again." },
                 { kind: "p", text: "Everything the command and the programs it starts print to the terminal passes through KeyHandoff on the way, so a key printed plain, base64, hex, URL-encoded or backwards shows as `[KeyHandoff: Stripe hidden]`." },
-                { kind: "p", text: "**Placeholders.** On Linux, when a key's server is known, the program never gets the key at all. It gets a stand-in with the same prefix and length, and KeyHandoff swaps the real key in only inside an encrypted connection to that server, after checking its certificate. Print the variable, upload your `.env`, or let a package read your environment, and all anyone gets is the stand-in. Well-known keys (Stripe, OpenAI, Anthropic, GitHub, Slack and more) know their server already; for others, click **Set its server** on the key's row and type it, like `api.example.com`." },
-                { kind: "p", text: "**Tripwires.** A stand-in only ever belongs on its key's own server, so one headed anywhere else is a leak in the act. KeyHandoff stops that connection before a byte leaves, shows you which command tried and where, and refuses that destination for your programs from then on, and for everyone on your team folders. Every run gets its own stand-ins, so if one turns up later in a log or a chat, paste it into KeyHandoff to see which run it came from." },
-                { kind: "p", text: "This works for programs that use the system's OpenSSL, which covers Python, Ruby, PHP, curl and most command-line tools, and for Node.js, which KeyHandoff hooks separately. Go, Java and Rust programs bring their own encryption, so for now a request from them with a stand-in is refused by the server; clear the key's server to give them the key itself." },
+                { kind: "p", text: "**Stand-ins.** With a supported runtime and a configured server, KeyHandoff can give the program a temporary value and substitute the real key inside a verified TLS connection. An incomplete provider key can stop a protected run. Check the stored value with the provider instead of removing its server restriction." },
+                { kind: "p", text: "**Direct delivery.** Loaders, PowerShell and other unsupported programs can receive actual keys. They can send those values anywhere. Output masking reduces accidental disclosure but cannot control what a program writes to files or sends over the network." },
+                { kind: "p", text: "Stand-in coverage depends on the runtime and platform. Node.js has a dedicated hook. On Linux, the system OpenSSL hook also covers compatible clients. Check the [platform guide](" + GITHUB + "/blob/main/docs/parity.md) before relying on a particular client." },
                 { kind: "p", text: "**On Windows and macOS**, stand-ins work for Node.js programs (`node`, `npm`, `npx`, `pnpm`, `yarn`, `tsx`). Other programs, Python included, get the key itself for now, with every printed form of it hidden. On macOS, System Integrity Protection keeps the hook out of Apple's own programs, such as `/usr/bin/python3` and `curl`." },
                 { kind: "p", text: "`--env` picks another file than `.env`, and `--profile` another profile. The command's exit code is passed back." },
                 { kind: "callout", tone: "note", text: "Your program has to read the key from its environment. Code that opens `.env` and reads the value itself gets `handoff:Stripe` instead. See [Code that reads .env itself](#reads-env-file)." },
@@ -410,10 +434,44 @@ export const docs = defineDocs({
               answer: "The first time a command asks KeyHandoff for a key, the window shows the command and the folder it runs in. Always allow covers that command, in that folder, for those keys, until the script changes. Just once and Deny are the other choices.",
               blocks: [
                 { kind: "p", text: "KeyHandoff asks the operating system which program is asking and where it runs, and shows the command line so you can recognise the script. The approval is bound to the command and the files it names, because allowing `python` everywhere would allow every script, including a one-off `python -c` an AI assistant writes." },
-                { kind: "p", text: "**AI coding agents.** When Claude Code, Cursor, Codex, GitHub Copilot, Aider, Windsurf or Gemini CLI started the command, KeyHandoff always asks, names the agent, and offers **Allow 30 min** instead of Always. Read the command before you allow it: that's exactly what gets the key." },
-                { kind: "p", text: "**Background jobs.** A command started by a systemd timer or service, `systemd-run`, cron, at, Task Scheduler or launchd can't answer a prompt, so it is offered **Allow once** only, and plain Always allow doesn't cover it. To let a job run on its own, run its exact command once yourself in its working folder, tick **also in the background** and choose **Always allow**. If you already chose Always allow for that exact command, its next background run offers **Allow in the background**, which extends your approval and never creates a new one. After that the job runs unattended while KeyHandoff is unlocked. An edited script, other arguments, another folder or another key ask again, Allow once only. A command an AI agent started never gets or uses a background approval." },
-                { kind: "p", text: "A program waits up to {fact:programWait} for your answer, then is refused. While KeyHandoff is locked, a request waits for you to unlock it, then is refused, so a timer that fires while the screen is locked gets nothing. Forgetting a key removes its approvals." },
+                { kind: "p", text: "**AI agents.** Check the named agent and command. A terminal inside an agent app may also count as an agent request. Agents cannot create or use lasting background permission. A verified session can offer 30-minute access. Choose the command-only option for a narrower grant." },
+                { kind: "p", text: "**Background jobs.** Review a [scheduled command](#automations) in a standalone terminal. An interactive approval alone does not grant unattended access." },
+                { kind: "p", text: "Allow up to {fact:programWait} to answer a prompt. Ordinary requests wait up to {fact:unlockWait} for unlock. Separately approved Windows jobs can run while locked. Forgetting a key removes its approvals." },
                 { kind: "callout", tone: "warn", text: "The prompt is a decision, not a lock: anything running as you could run the same command in the same folder. And a program that has a key can do anything with it." },
+              ],
+            },
+          ],
+        },
+        {
+          id: "manual-jobs",
+          title: "Scheduled work",
+          children: [
+            {
+              id: "automations",
+              title: "Automations",
+              question: "How can I approve a scheduled job without running it?",
+              answer: "On Windows, open Automations and choose Review and approve. Check the script, working folder and keys. Review saves permission without launching the job or handing it any keys.",
+              keywords: ["PowerShell", "Task Scheduler", "cron", "background", "locked"],
+              blocks: [
+                { kind: "p", text: "**Windows setup.** Look for a single-action task using the installed KeyHandoff CLI, default profile, a local working folder and PowerShell with `-NoProfile` and an absolute `-File` path. Confirm the next run and previous Windows result. Review only scripts and dependencies you trust." },
+                { kind: "p", text: "**Other jobs.** In a standalone terminal outside an agent app, open the scheduled working folder. Add `--review-background` immediately after `keyhandoff run`. Keep the profile, environment file and arguments identical. For example, to review a Python report, use the command below." },
+                { kind: "code", language: "sh", code: "keyhandoff run --review-background -- python report.py" },
+                { kind: "p", text: "Choose **Always allow in the background**. Leave the actual timer command unchanged. Matching commands can reuse the grant from other timers. Keep KeyHandoff open and unlocked unless you set up the Windows exception below." },
+                { kind: "p", text: "**Allow while locked on Windows.** Choose **Ask to unlock** in Security. Open the approved job, select **Allow while locked**, check each key and confirm **Allow until revoked** with your vault passphrase. Only eligible personal, permanent keys qualify. Shared or temporary keys, custom server lists and private certificates are excluded." },
+                { kind: "callout", tone: "warn", text: "PowerShell receives real values. For recognized provider keys you must separately confirm direct access. That script can use a key outside the listed servers. This does not change the key’s general server settings." },
+                { kind: "p", text: "**After a restart**, sign in, start KeyHandoff and unlock once. You can lock it again immediately. Stay signed in and leave the app running. Only the approved keys stay available for matching locked jobs. Quitting clears them from memory. Locked permission stays on this computer and is excluded from backups." },
+                { kind: "p", text: "**Change or stop access.** Recheck the job after a script, argument, folder or key mapping changes. Remove obsolete approvals because an old mapping can work again. **Stop locked access** withdraws the exception. Pause or revoke background access separately. Neither action edits the Windows schedule. Check [Activity](#activity) after a run." },
+              ],
+            },
+            {
+              id: "activity",
+              title: "Activity",
+              question: "Did my scheduled job get its keys and finish?",
+              answer: "Open Activity, refresh and search for the job. Check the request, approval, key delivery and command result separately. Confirm the final report at its destination.",
+              blocks: [
+                { kind: "p", text: "A refusal means the job did not get its requested keys. Check the exact command and folder, the selected keys and whether you have unlocked once since restarting. Review the job again if its scope changed." },
+                { kind: "p", text: "A zero exit code is not a delivery receipt. If the runner could not forward output it can report failure even after the program completed. Check the file, inbox or service before retrying to avoid sending a duplicate." },
+                { kind: "p", text: "Activity keeps up to 1,000 recent events encrypted locally. Events from before the feature was installed or while the app was closed are unavailable. A crash, deletion or rollback can leave gaps." },
               ],
             },
           ],
@@ -428,14 +486,14 @@ export const docs = defineDocs({
               question: "How is the KeyHandoff vault locked?",
               answer: "KeyHandoff starts locked, and your passphrase opens it. It locks again when the computer sleeps or the screen locks, and from the lock button. A recovery code you wrote down at setup always gets you back in.",
               blocks: [
-                { kind: "p", text: "While it's locked, a program running as you can read every KeyHandoff file and still can't open a key. Locking drops the key that opens the vault from memory." },
+                { kind: "p", text: "Locking drops the vault key from memory. If you enabled locked jobs on Windows, their selected keys can stay available to the matching tasks. Quit the app to clear those copies." },
                 {
                   kind: "list",
                   items: [
                     "**Lock now:** the lock icon in the title bar.",
                     "**Automatically:** when the computer sleeps or the screen locks.",
                     "**After a quiet spell:** off by default. Under Security, pick **Lock after**: 15 minutes or 1 hour. It applies straight away.",
-                    "**Programs while locked:** a program asking for a key brings the window forward and waits up to {fact:unlockWait}.",
+                     "**Programs while locked:** ordinary requests wait up to {fact:unlockWait}. An approved Windows job with [locked access](#automations) can still receive its specified keys.",
                   ],
                 },
                 { kind: "p", text: "**Security**, at the bottom of the home screen, offers a [PIN instead of the passphrase](#tpm-pin) and [Remember on this computer](#remember)." },
@@ -466,6 +524,16 @@ export const docs = defineDocs({
               blocks: [
                 { kind: "p", text: "Remembering keeps a copy of the vault key with the operating system: Windows' DPAPI, on macOS the login Keychain, or on Linux the system keyring (or a private file without one). Your computer's sign-in is then the only lock left." },
                 { kind: "p", text: "Pick **Ask to unlock** in Security to turn it off; the copy is deleted. Your passphrase and recovery code work either way." },
+              ],
+            },
+            {
+              id: "backup",
+              title: "Backup and restore",
+              question: "How do I move my keys to another computer?",
+              answer: "Open Security and choose Save a backup. Keep the encrypted backup separate from the recovery code you wrote down at setup. You need that code to restore it.",
+              blocks: [
+                { kind: "p", text: "On a new installation, choose **Restore a backup** at first setup. Enter the original recovery code and select the backup file. Follow the prompts to secure the new vault. Keep the old computer available until you check the restored keys." },
+                { kind: "p", text: "Do not use a backup to transfer one-time keys or locked job permissions. Review scheduled tasks and program access on the destination. Keep the backup private and never send your recovery code with it." },
               ],
             },
             {
@@ -506,7 +574,7 @@ export const docs = defineDocs({
               question: "What does KeyHandoff not protect against?",
               answer: "KeyHandoff can't stop a program watching the clipboard from reading a key at the moment you copy it, or stop malware running as you from reaching the vault while it's unlocked. A program you allow can do anything with the key it gets.",
               blocks: [
-                { kind: "compare", before: { title: "What holds", text: "A sealed file opens once, on one computer. Sending leaves nothing new behind. Keys are encrypted on disk and never shown. While locked, no program can open them. No servers or accounts." },
+                { kind: "compare", before: { title: "What holds", text: "A sealed file is addressed to one computer. The vault encrypts stored keys. Locking blocks ordinary requests. Selected keys can remain available to approved Windows jobs." },
                   after: { title: "What doesn't", text: "The copy moment on the clipboard. Anything running as you while unlocked. What an allowed program does with a key. An administrator, or a computer an attacker controls." } },
                 { kind: "p", text: "The full list, with the test or design rule behind each claim, is in [What KeyHandoff protects, and what it doesn't](" + GITHUB + "/blob/main/docs/threats.md)." },
               ],
@@ -592,14 +660,14 @@ export const docs = defineDocs({
           title: "What a lock can and can't do",
           published: "2026-10-31",
           question: "What does locking the KeyHandoff vault protect against?",
-          answer: "While KeyHandoff is locked, a program running as you can read every file and still can't open a key without your passphrase. While it's unlocked, that program could reach the vault. Locking on sleep and screen lock keeps the open window short.",
+          answer: "With Ask to unlock, locking closes ordinary vault access. Windows jobs you explicitly allow while locked retain access to their selected keys until you quit or revoke access.",
           blocks: [
             { kind: "p", text: "Many apps encrypt their data with a key the operating system hands to any program running as you: Windows' DPAPI, a desktop keyring. That stops someone who steals the disk. It doesn't stop malware already running as you, which is what infostealers are." },
             { kind: "p", text: "So KeyHandoff's vault key is wrapped by something only you can give: a passphrase, hashed with Argon2id so each guess is slow. A copy of the files is useless without it; five random words are out of reach for any guesser, though a short, common passphrase isn't." },
             { kind: "table", head: ["", "Locked or closed", "Unlocked"], rows: [
               ["Reads every KeyHandoff file", "Gets ciphertext", "Gets ciphertext"],
-              ["Asks for a key like an allowed program", "Waits for you", "May get it"],
-              ["Reads KeyHandoff's memory", "Nothing to find", "Could find the vault key"],
+              ["Asks for a key", "Waits for unlock unless an approved locked job matches", "Needs approval"],
+              ["Reads KeyHandoff's memory", "Approved job keys can remain while locked", "Could find the vault key"],
               ["Logs your keyboard", "Could catch the passphrase", "Could catch the passphrase"],
             ] },
             { kind: "p", text: "That's why KeyHandoff locks again whenever you step away: on sleep, on screen lock, from the lock button. **Remember on this computer** gives this up on purpose, for people who'd rather not type anything, and says so before you turn it on." },

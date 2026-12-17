@@ -122,6 +122,10 @@ Group contacts into a team and one send reaches everyone. Put the team in a fold
 
 ## Use a key in your code
 
+**Upgrading to 0.4.3?** Update the loader copies in your projects too. Check older imports for duplicate assignments or fragments of multiline values. The upgrade leaves existing files alone. Use UTF-8 without a byte order mark, one assignment per line and unique names. The process environment wins over the file, including inherited pointers. An explicit `--env FILE` must be readable. The default `.env` may be absent.
+
+See [Automations](https://keyhandoff.dev/docs/automations/) for scheduled jobs and [Activity](https://keyhandoff.dev/docs/activity/) to check requests and results. If output delivery fails, check the destination before retrying. The program may already have run.
+
 Your `.env` holds a pointer instead of the key:
 
 ```diff
@@ -189,7 +193,7 @@ Everything below is measured and rerunnable with [`eval/run.sh`](eval/run.sh), a
 <summary><b>What it protects, and what it doesn't</b></summary>
 <br>
 
-Chat and email only ever carry a sealed file. Sending leaves nothing new on the sender's computer, a sealed file opens once, keys are encrypted on disk and never shown, and there are no servers, accounts or telemetry. The only network request is the check for a signed update.
+Sealed files let you send a key without putting the value in chat or email. Keys are encrypted on disk. KeyHandoff has no hosted vault or telemetry. It checks GitHub for updates and can use the local network for Nearby sharing.
 
 It can't stop a program that's watching the clipboard from reading a key at the moment you copy it, or stop anything running as you from reaching the vault while it is unlocked. When locked, the full vault requires an unlock method. If you enabled overnight access, the approved keys remain usable by matching jobs and may be accessible to software that can inspect the app’s memory. A program you allow can do anything with the key it gets. **[docs/threats.md](docs/threats.md)** has the full list, with the test or design rule behind each claim.
 
@@ -220,7 +224,7 @@ The passphrase and recovery code always work. If you lose both, the keys can't b
 
 ## Install
 
-Download it from **[keyhandoff.dev](https://keyhandoff.dev/#download)** or [GitHub releases](https://github.com/junovhs/keyhandoff/releases): a Windows installer, a `.dmg` for macOS (Intel and Apple silicon, from 0.3.1), or a `.deb` or AppImage for Linux (X11). Installed copies check GitHub for a signed update at launch and every six hours. While KeyHandoff is locked, a Windows, macOS or AppImage update installs and restarts on its own; otherwise **Restart to update** shows in the title bar. A `.deb` update always waits for that click, because installing it asks for your password.
+Download from **[keyhandoff.dev](https://keyhandoff.dev/#download)** or [GitHub releases](https://github.com/junovhs/keyhandoff/releases). Compare the download with the matching SHA256SUMS entry. A manual download may be available before an automatic update. The updater requires a published manifest and a valid package signature, and waits at least 48 hours after signing. To upgrade manually, make a backup, quit the app, install in the same location and unlock your original profile before the next scheduled run.
 
 Windows, macOS 10.15 or later, and Linux (X11). Wayland isn't supported. The Mac app is new (beta) and isn't notarized yet, so macOS stops it the first time: open it once, then choose **System Settings → Privacy & Security → Open Anyway** (on macOS 14 or earlier, right-click it in Applications and choose **Open** instead). [What works on which system](docs/parity.md) lists the few things that work on one but not yet the other.
 
@@ -272,7 +276,7 @@ See [the typing implementation notes](docs/typing.md) for the native interface a
 <summary><b>Release</b></summary>
 <br>
 
-Set `version` in `src-tauri/Cargo.toml` and add a `## [x.y.z]` section to [CHANGELOG.md](CHANGELOG.md). Once both are on `main`, [the release workflow](.github/workflows/release.yml) builds the Windows installer, `.deb`, AppImage and a universal macOS `.dmg` and drafts a release with `SHA256SUMS`. CI never holds the updater key: the owner signs the draft offline and publishes it with `scripts/sign-release.sh`, which also writes the updater's `latest.json`, then deploys keyhandoff.dev from the owner's computer so its download links follow. See [docs/releasing.md](docs/releasing.md). The repository holds no secrets.
+Update the desktop Cargo version and lockfile, then add a matching [changelog](CHANGELOG.md) entry. The [release workflow](.github/workflows/release.yml) drafts the Windows installer, Linux packages, universal Mac disk image and app archive with SHA256SUMS. The owner verifies the artifacts and deploys the website separately. Automatic updates require offline signing. See [the release guide](docs/releasing.md).
 
 </details>
 

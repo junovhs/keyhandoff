@@ -25,3 +25,23 @@
   --dd-mono: "Geist Mono Variable", ui-monospace, monospace;
   --dd-ease: cubic-bezier(.22, 1, .36, 1);
 }
+
+/* Keep the manual and reference reachable beside the fixed Contents control. */
+@media (max-width: 559px) {
+  html .dd-bar {
+    flex-wrap: wrap;
+    height: auto;
+    gap: 4px;
+    padding: 6px 12px 8px;
+  }
+  html .dd-bar .dd-bar-tabs { flex: 0 0 100%; margin: 0; }
+  html .dd-bar-tab { flex: 1; text-align: center; justify-content: center; }
+  html { scroll-padding-top: 104px; }
+  html .dd-ref-errors > li { grid-template-columns: minmax(0, 1fr); gap: 4px; overflow-wrap: anywhere; }
+  html .dd-ref-errors code { white-space: normal; overflow-wrap: anywhere; }
+}
+
+@media (max-width: 559px) {
+  .dd-p, .dd-p code, .dd-compare-text, .dd-compare-text code, dd, dt, .dd-facts-head { overflow-wrap: anywhere; white-space: normal; }
+  .dd-compare-item, .dd-facts-head, dd, dt { min-width: 0; }
+}

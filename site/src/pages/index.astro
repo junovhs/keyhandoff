@@ -14,7 +14,7 @@ import { scopeAppCss } from "../lib/app-css.mjs";
 import { getLatestRelease, formatSize, ALL_RELEASES } from "../lib/releases.mjs";
 
 const title = "KeyHandoff: the open source secrets manager";
-const description = "The free, open source secrets manager. Save, use and share API keys without anyone ever seeing them. Programs and AI agents use keys without holding them, and KeyHandoff asks you before an agent gets one. No servers, no accounts.";
+const description = "Keep API keys in a local vault. Share sealed keys with teammates, review AI agent requests and approve scheduled PowerShell jobs on Windows. Free and open source.";
 const GITHUB = "https://github.com/junovhs/keyhandoff";
 // Null until the first release; then the end of the page offers its installers.
 const release = await getLatestRelease();
@@ -93,13 +93,14 @@ const INCIDENTS = [
                 <h1 class="hero-title">The open source <br /><span class="pearl-text">secrets manager.</span></h1>
         <ul class="points" data-points>
           <li><Icon name="key" size={22} />Save, use and share keys safely.</li>
-          <li><Icon name="terminal" size={22} />Your programs never hold the real key.</li>
-          <li><Icon name="bot" size={22} />AI agents have to ask you first.</li>
+          <li><Icon name="terminal" size={22} />Replace secrets in .env with pointers.</li>
+          <li><Icon name="bot" size={22} />Review requests from AI agents.</li>
         </ul>
         <div class="cta">
           <a class="btn primary" href="#download"><Icon name="down" />Download</a>
           <a class="btn secondary" href={GITHUB}>See the code <Icon name="out" /></a>
         </div>
+        <a class="jobs-link" href="#automations">New in 0.4 · Scheduled jobs and Activity <span aria-hidden="true">↓</span></a>
       </div>
 
       <!-- The real vault window, drawn with the app's own stylesheet (.kh). It reads
@@ -260,7 +261,7 @@ const INCIDENTS = [
     </section>
 
     <section class="wrap" id="code">
-      <h2 class="big-q rv">Your program gets a stand-in. <br /><span class="pearl-text">The real key only goes to Stripe.</span></h2>
+      <h2 class="big-q rv">Give supported programs a stand-in. <br /><span class="pearl-text">Send the real key to Stripe.</span></h2>
       <!-- Your program holds a stand-in (the hollow key). When it calls Stripe,
            KeyHandoff swaps the real key in inside the encrypted connection, so only
            Stripe ever gets it. The page's key docks at KeyHandoff and plays the swap
@@ -274,6 +275,7 @@ const INCIDENTS = [
       </div>
     </section>
 
+    <p class="limits"><a href="/docs/keyhandoff-run/">Which programs receive the real key?</a></p>
     <section class="wrap" id="agents">
       <h2 class="big-q rv">An AI agent asks for the key. <br /><span class="pearl-text">KeyHandoff asks you.</span></h2>
       <!-- Claude Code's command waits on the Stripe key; KeyHandoff shows its real
@@ -371,6 +373,24 @@ const INCIDENTS = [
       </div>
     </section>
 
+    <section id="automations" class="wrap jobs">
+      <div class="jobs-copy">
+        <span class="eyebrow"><Icon name="terminal" />Windows Automations</span>
+        <h2>Approve tonight’s job <span class="pearl-text">before you lock up.</span></h2>
+        <p>Check the script, folder and keys without starting a run. If a job needs access while the vault is locked, give it separate permission. Revoke it anytime without changing the schedule.</p>
+        <a class="btn secondary" href="/docs/automations/">Set up a scheduled job <Icon name="right" /></a>
+      </div>
+      <div class="jobs-story">
+        <div class="jobs-top"><span><Icon name="terminal" size={18} /> Nightly report</span><small>Example</small></div>
+        <ol>
+          <li><time>17:30</time><div><b>Review the job</b><p>Check report.ps1 and its reporting key. PowerShell receives the real value.</p></div></li>
+          <li><time>02:00</time><div><b>Run while locked</b><p>Stay signed in and keep KeyHandoff open. Unlock once after restarting.</p></div></li>
+          <li><time>08:15</time><div><b>Check Activity</b><p>See the key request and exit result. Check your inbox to confirm delivery.</p></div></li>
+        </ol>
+        <a href="/docs/activity/">Read the Activity guide <span aria-hidden="true">→</span></a>
+      </div>
+    </section>
+
     <section class="wrap" id="built-in">
       <div class="head center rv">
         <span class="eyebrow"><Icon name="shield" />Built in, everywhere</span>
@@ -400,7 +420,7 @@ const INCIDENTS = [
     <section class="wrap end rv" id="download" data-release-tag={release?.tag}>
       <span class="tile lg" data-home><Logo height={42} /></span>
       <h2>Safe secrets should be free. <br /><span class="pearl-text">So we made them free.</span></h2>
-      <p class="sub">KeyHandoff is free and open source, for you, your team and everyone else. Fewer leaked keys makes the whole internet safer.</p>
+      <p class="sub">Bring your existing projects. Import .env files, keep the keys you already use and review each program’s access.</p>
       {release ? (
         <>
           <p class="release-meta">Version {release.version} · <time datetime={release.date}>{release.date}</time> · x86-64{release.packages.some((p) => p.id === "mac") ? " · Apple silicon" : ""}</p>
@@ -413,10 +433,11 @@ const INCIDENTS = [
               </a>
             ))}
           </div>
+          <p class="upgrade-note">Already installed? Back up first, quit the app and install over your existing copy. {release.hasUpdater ? "Signed updates have a 48-hour waiting period." : "This release is available by manual download."}</p>
           <details class="install-help">
             <summary>Install help</summary>
             <ul class="install-notes">
-            <li><b>Windows 10 or 11:</b> run the installer. It isn't code-signed yet, so SmartScreen may ask: choose <b>More info</b>, then <b>Run anyway</b>.</li>
+            <li><b>Windows 10 or 11:</b> run the installer. The installer has no Windows publisher signature. Check its source and compare the SHA-256 hash before opening it. If anything looks unfamiliar, stop.</li>
             {release.packages.some((p) => p.id === "mac") && (
               <li><b>macOS 10.15 or later:</b> open the .dmg and drag KeyHandoff to Applications. The Mac app is new (beta) and isn't notarized yet, so macOS stops it the first time: open it once, then choose <b>System Settings → Privacy &amp; Security → Open Anyway</b> (on macOS 14 or earlier, right-click it and choose <b>Open</b> instead).</li>
             )}
@@ -467,3 +488,20 @@ const INCIDENTS = [
     </script>
   </body>
 </html>
+
+<style>
+  .jobs-link, .jobs-story > a { display: inline-flex; gap: .6em; align-items: center; color: inherit; font-size: .94rem; font-weight: 550; text-decoration: underline; text-underline-offset: .3em; }
+  .jobs-link { margin-top: 1.6rem; }
+  .jobs { display: grid; grid-template-columns: 1fr 1fr; gap: clamp(32px, 7vw, 110px); align-items: center; padding-block: clamp(60px, 9vw, 140px); scroll-margin-top: 60px; }
+  .jobs-copy h2 { font-size: clamp(2.25rem, 4vw, 4rem); line-height: 1.04; letter-spacing: -.05em; margin-block: .45em; }
+  .jobs-copy p, .jobs-story p, .upgrade-note { line-height: 1.55; opacity: .8; }
+  .jobs-copy p { margin: 0 0 1.6em; font-size: 1.1rem; }
+  .jobs-story { padding: clamp(20px, 3vw, 42px); border: 1px solid var(--hair-strong); border-radius: 24px; background: var(--raised); }
+  .jobs-top, .jobs-top span { display: flex; gap: 10px; align-items: center; justify-content: space-between; font-weight: 600; }
+  .jobs-top small, .jobs-story time { font: .84rem var(--mono); opacity: .75; }
+  .jobs-story ol { padding: 0; list-style: none; margin: 22px 0 8px; }
+  .jobs-story li { display: grid; grid-template-columns: 4.5em 1fr; align-items: baseline; padding-block: 1.2em; border-top: 1px solid var(--hair); }
+  .jobs-story p { margin: .35em 0 0; font-size: .96rem; }
+  .upgrade-note { margin: 1.35em auto; max-width: 54ch; font-size: .95rem; }
+  @media (max-width: 800px) { .jobs { grid-template-columns: 1fr; } .jobs-story li { grid-template-columns: 3.8em 1fr; } }
+</style>
