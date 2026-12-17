@@ -104,7 +104,7 @@ pub fn seal(sender: &Identity, request: &Request, payload: &Payload, now: u64) -
     }
     let plaintext = payload.encode()?;
 
-    let ephemeral = EphemeralSecret::random_from_rng(OsRng);
+    let ephemeral = EphemeralSecret::random();
     let ephemeral_public = PublicKey::from(&ephemeral).to_bytes();
     let one_time = PublicKey::from(*request.one_time_key());
     let shared = ephemeral.diffie_hellman(&one_time);

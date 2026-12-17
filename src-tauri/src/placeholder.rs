@@ -57,6 +57,7 @@ pub fn placeholder(key: &[u8]) -> Option<Zeroizing<String>> {
     }
     let prefix = prefix_len(key);
     let body = &key[prefix..];
+    if body.is_empty() { return None; }
     let alphabet: Vec<u8> = if body.iter().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
         b"0123456789abcdef".to_vec()
     } else {
@@ -72,7 +73,7 @@ pub fn placeholder(key: &[u8]) -> Option<Zeroizing<String>> {
         }
         a
     };
-    loop {
+    for _ in 0..32 {
         let mut out = Zeroizing::new(String::with_capacity(key.len()));
         out.push_str(std::str::from_utf8(&key[..prefix]).ok()?);
         for _ in body {
@@ -82,6 +83,7 @@ pub fn placeholder(key: &[u8]) -> Option<Zeroizing<String>> {
             return Some(out);
         }
     }
+    None
 }
 
 /// Whether `text` holds `needle`, as written or inside up to `depth` layers
@@ -125,6 +127,13 @@ fn prefix_len(key: &[u8]) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exact_provider_prefixes_cannot_be_disguised() {
+        for (prefix, _) in super::KNOWN {
+            assert!(super::placeholder(prefix.as_bytes()).is_none());
+        }
+    }
+
     use super::*;
 
     #[test]

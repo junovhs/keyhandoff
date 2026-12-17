@@ -223,8 +223,21 @@ impl Vault {
         let items: Items = serde_json::from_slice(&bytes[32..]).map_err(|_| "The vault file is damaged.".to_string())?;
         let mut vault = Self { key: Zeroizing::new(key), items: Vec::new(), opened: items.opened };
         // Vaults saved before names were unique can hold duplicates.
+        let mut taken = std::collections::HashSet::with_capacity(items.items.len());
+        let mut next = std::collections::HashMap::new();
         for mut item in items.items {
-            item.label = vault.free_name(&item.label);
+            let base = item.label.trim();
+            let normalized = base.to_lowercase();
+            item.label = if taken.insert(normalized.clone()) {
+                base.to_owned()
+            } else {
+                let suffix = next.entry(normalized).or_insert(2usize);
+                loop {
+                    let candidate = format!("{base} {suffix}");
+                    *suffix += 1;
+                    if taken.insert(candidate.to_lowercase()) { break candidate; }
+                }
+            };
             vault.items.push(item);
         }
         Ok(vault)
@@ -283,6 +296,21 @@ mod tests {
         v.items[1].label = "Stripe live".into();
         let back = Vault::from_bytes(&v.to_bytes()).unwrap();
         assert_eq!(back.find("Stripe live 2"), Some(b));
+    }
+
+    #[test]
+    fn legacy_numbering_preserves_ids_and_existing_suffixes() {
+        let mut v = Vault::new();
+        let mut expected = Vault::new();
+        let mut names = Vec::new();
+        for (i, label) in [" É ", "É 3", "é", "É", "é 2", "é"].iter().enumerate() {
+            let id = v.add(&i.to_string(), None, None, &secret(), Keep::Forever, NOW);
+            v.items[i].label = label.to_string();
+            names.push((expected.free_name(label), id));
+            expected.add(label, None, None, &secret(), Keep::Forever, NOW);
+        }
+        let back = Vault::from_bytes(&v.to_bytes()).unwrap();
+        for (name, id) in names { assert_eq!(back.find(&name), Some(id)); }
     }
 
     #[test]

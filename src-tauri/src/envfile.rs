@@ -14,19 +14,30 @@ pub struct Entry {
     line: usize,
 }
 
-/// The variables in `text` that hold a value, in file order. A variable set
-/// twice counts once, as its last line (what loaders use).
-pub fn entries(text: &str) -> Vec<Entry> {
-    let mut out: Vec<Entry> = Vec::new();
+/// Validate all assignments before selecting plaintext or pointers.
+pub fn assignments(text: &str) -> Result<Vec<Entry>, String> {
+    let mut seen = std::collections::HashMap::new();
+    let mut out = Vec::new();
     for (line, raw) in text.split('\n').enumerate() {
-        let Some((var, value)) = parse(raw) else { continue };
-        if value.is_empty() || value.starts_with(PREFIX) {
-            continue;
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+        if raw.contains(['\r', '\0', '\u{feff}']) {
+            return Err(format!("Check line {}. Save the environment file as UTF-8 without a byte order mark.", line + 1));
         }
-        out.retain(|e| e.var != var);
-        out.push(Entry { var: var.to_string(), value: Zeroizing::new(value.to_string()), line });
+        if raw.trim().is_empty() || raw.trim_start().starts_with('#') { continue; }
+        let (var, value) = parse(raw).ok_or_else(|| format!("Check line {} of the environment file. Use one complete assignment per line.", line + 1))?;
+        let key = if cfg!(windows) { var.to_ascii_uppercase() } else { var.to_owned() };
+        if let Some(first) = seen.insert(key, line + 1) {
+            return Err(format!("Variable on lines {first} and {} is repeated. Keep just one assignment.", line + 1));
+        }
+        out.push(Entry { var: var.to_owned(), value: Zeroizing::new(value.to_owned()), line });
     }
-    out
+    Ok(out)
+}
+
+pub fn entries(text: &str) -> Result<Vec<Entry>, String> {
+    let mut all = assignments(text)?;
+    all.retain(|e| !e.value.is_empty() && !e.value.starts_with(PREFIX));
+    Ok(all)
 }
 
 /// `text` with each `(entry, key name)` line replaced by a pointer to that
@@ -85,11 +96,15 @@ fn parse(raw: &str) -> Option<(&str, &str)> {
     if var.is_empty() || !var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return None;
     }
-    let b = value.as_bytes();
-    if b.len() >= 2 && b[0] == b[b.len() - 1] && (b[0] == b'"' || b[0] == b'\'') {
-        value = &value[1..value.len() - 1];
-    } else if let Some((before, _)) = value.split_once(" #") {
-        value = before.trim_end();
+    if let Some(quote @ ('"' | '\'' | '`')) = value.chars().next() {
+        let (inner, tail) = value[1..].split_once(quote)?;
+        if inner.ends_with('\\') || (!tail.is_empty() && !tail.trim_start().starts_with('#')) {
+            return None;
+        }
+        value = inner;
+    } else {
+        if let Some((before, _)) = value.split_once(" #") { value = before.trim_end(); }
+        if value.ends_with('\\') { return None; }
     }
     Some((var, value))
 }
@@ -102,7 +117,7 @@ mod tests {
 
     #[test]
     fn finds_values_and_skips_pointers_comments_and_empties() {
-        let found: Vec<_> = entries(FILE).into_iter().map(|e| (e.var, e.value.to_string())).collect();
+        let found: Vec<_> = entries(FILE).unwrap().into_iter().map(|e| (e.var, e.value.to_string())).collect();
         assert_eq!(
             found,
             [
@@ -112,13 +127,13 @@ mod tests {
                 ("PIPEDRIVE_API_TOKEN".into(), "pd_synthetic_9876543210".into()),
             ]
         );
-        let guess: Vec<_> = entries(FILE).iter().map(|e| looks_secret(&e.var, &e.value)).collect();
+        let guess: Vec<_> = entries(FILE).unwrap().iter().map(|e| looks_secret(&e.var, &e.value)).collect();
         assert_eq!(guess, [true, false, true, true]);
     }
 
     #[test]
     fn rewrites_only_the_imported_lines() {
-        let found = entries(FILE);
+        let found = entries(FILE).unwrap();
         let done = [(&found[0], "DIALPAD_API_KEY"), (&found[2], "Anthropic main")];
         let out = with_pointers(FILE, &done);
         assert_eq!(
@@ -126,7 +141,21 @@ mod tests {
             "# tp-dialpad\r\nDIALPAD_API_KEY=handoff:DIALPAD_API_KEY\r\nFORMSITE_API_BASE=https://fs1.formsite.com/api/v2\r\n\r\nexport ANTHROPIC_API_KEY=\"handoff:Anthropic main\"\r\nJEV_API_KEY=handoff:Jev\r\nPIPEDRIVE_API_TOKEN=pd_synthetic_9876543210 # rotated in May\r\nEMPTY=\r\n"
         );
         // Read back, the rewritten lines are pointers and nothing else moved.
-        let again: Vec<_> = entries(&out).into_iter().map(|e| e.var).collect();
+        let again: Vec<_> = entries(&out).unwrap().into_iter().map(|e| e.var).collect();
         assert_eq!(again, ["FORMSITE_API_BASE", "PIPEDRIVE_API_TOKEN"]);
+    }
+
+    #[test]
+    fn reject_ambiguous_files_without_echoing_values() {
+        for suffix in ["other", "", "handoff:Other"] {
+            let text = format!("TOKEN=private_sample\r\nexport TOKEN={suffix}\r\n");
+            let err = entries(&text).err().unwrap();
+            assert!(err.contains("1 and 2") && !err.contains("private_sample"));
+        }
+        for text in ["A=\"first\nlast\"", "A='open", "A=first\\\nB=last", "\u{feff}A=one"] {
+            assert!(entries(text).is_err());
+        }
+        assert_eq!(entries("KEY=\"abc # def\" # note").unwrap()[0].value.as_str(), "abc # def");
+        if cfg!(windows) { assert!(assignments("Key=a\nKEY=b").is_err()); }
     }
 }

@@ -39,7 +39,7 @@ class KeyHandoffError(RuntimeError):
     pass
 
 
-def load(path=".env", profile=None, mask=True):
+def load(path=None, profile=None, mask=True):
     """Set every variable whose value is a ``handoff:`` pointer, from the
     environment or from the .env file at ``path``. A variable already set to
     a real value is left alone. Returns the names of the variables set."""
@@ -50,6 +50,8 @@ def load(path=".env", profile=None, mask=True):
     if not pointers:
         return []
     names = sorted(set(pointers.values()))
+    if "" in names:
+        raise KeyHandoffError("A handoff pointer has no key name.")
     reply = _ask(names, profile or os.environ.get("KEYHANDOFF_PROFILE") or "default")
     if "error" in reply:
         raise KeyHandoffError(reply["error"])
@@ -62,21 +64,36 @@ def load(path=".env", profile=None, mask=True):
 
 def _read_env(path):
     try:
-        with open(path, encoding="utf-8") as f:
-            lines = f.read().splitlines()
-    except FileNotFoundError:
-        return
-    for line in lines:
+        with open(".env" if path is None else path, encoding="utf-8", newline="") as f:
+            lines = f.read().replace("\r\n", "\n").split("\n")
+    except (OSError, UnicodeError) as exc:
+        if path is None and isinstance(exc, FileNotFoundError):
+            return
+        raise KeyHandoffError("Could not read the environment file. Check the path, permissions and UTF-8 encoding.") from None
+    seen = set()
+    for number, line in enumerate(lines, 1):
+        error = KeyHandoffError(f"Check environment file line {number} for an invalid or repeated assignment.")
+        if any(c in line for c in "\r\0\ufeff"):
+            raise error
         line = line.strip()
+        if not line or line.startswith("#"):
+            continue
         if line.startswith("export "):
             line = line[len("export "):].lstrip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        var, value = (part.strip() for part in line.split("=", 1))
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-            value = value[1:-1]
+        var, sep, value = line.partition("=")
+        var, value = var.strip(), value.strip()
+        key = var.upper() if os.name == "nt" else var
+        if not sep or not var.isascii() or not var.replace("_", "a").isalnum() or key in seen:
+            raise error
+        seen.add(key)
+        if value and value[0] in "'\"\x60":
+            value, end, tail = value[1:].partition(value[0])
+            if not end or (tail.strip() and not tail.lstrip().startswith("#")):
+                raise error
         elif " #" in value:
             value = value.split(" #", 1)[0].rstrip()
+        if value.endswith("\\"):
+            raise error
         yield var, value
 
 

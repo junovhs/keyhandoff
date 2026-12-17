@@ -177,7 +177,7 @@ pub fn join(member: &Identity, name: &str, invite: &Invite, now: u64) -> Result<
     if !wire::valid_text(name, MAX_NAME_BYTES, false) {
         return Err(Error::InvalidField);
     }
-    let lock = TeamLock { secret: StaticSecret::random_from_rng(OsRng) };
+    let lock = TeamLock { secret: StaticSecret::random() };
     Ok((membership(member, name, invite, &lock, now)?, lock))
 }
 
@@ -333,7 +333,7 @@ pub fn seal_team(
     // One content key for the keys, wrapped once per member's lock.
     let mut content_key = Zeroizing::new([0u8; 32]);
     OsRng.try_fill_bytes(&mut content_key[..]).map_err(|_| Error::Randomness)?;
-    let ephemeral = StaticSecret::random_from_rng(OsRng);
+    let ephemeral = StaticSecret::random();
     let ephemeral_public = PublicKey::from(&ephemeral).to_bytes();
     bytes.extend_from_slice(&ephemeral_public);
     let header = bytes.clone();

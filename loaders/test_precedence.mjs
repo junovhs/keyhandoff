@@ -28,7 +28,7 @@ print(os.environ["KEY"], os.environ["FILE_ONLY"])`]],
       if (env[key].startsWith("handoff:") || /^(key|file_only)$/i.test(key)) delete env[key];
     }
     env.KEY = "handoff:EnvKey";
-    writeFileSync(env.FIXTURE, "KEY=handoff:DotEnvKey\nFILE_ONLY=handoff:Fallback");
+    writeFileSync(env.FIXTURE, "KEY=handoff:DotEnvKey\nFILE_ONLY=\"handoff:Fallback\" # note");
     const requests = [];
     const server = createServer((socket) => {
       let data = "";
@@ -49,5 +49,12 @@ print(os.environ["KEY"], os.environ["FILE_ONLY"])`]],
     const { stdout } = await promisify(execFile)(program, args, { cwd: loaders, env, timeout: 10000 });
     assert.deepEqual(requests, [["EnvKey", "Fallback"]]);
     assert.equal(stdout.trim(), "selected file");
+    for (const fixture of ["FILE_ONLY=handoff:Fallback\r\nexport FILE_ONLY=", 'TOKEN="sample_private\nlast"', Buffer.from([255]), null]) {
+      if (fixture === null) rmSync(env.FIXTURE);
+      else writeFileSync(env.FIXTURE, fixture);
+      await assert.rejects(promisify(execFile)(program, args, { cwd: loaders, env, timeout: 10000 }),
+        (e) => e.stderr.includes("environment file") && !e.stderr.includes("sample_private"));
+      assert.equal(requests.length, 1, "invalid file must stop before asking for even inherited pointers");
+    }
   });
 }

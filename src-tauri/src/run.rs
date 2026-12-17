@@ -37,7 +37,7 @@ pub type Out = Box<dyn Write + Send>;
 struct Options {
     review: bool,
     profile: String,
-    env_file: PathBuf,
+    env_file: Option<PathBuf>,
     command: Vec<String>,
 }
 
@@ -73,7 +73,7 @@ fn options(args: &[String]) -> Result<Options, String> {
     let mut options = Options {
         review: false,
         profile: std::env::var("KEYHANDOFF_PROFILE").unwrap_or_else(|_| "default".into()),
-        env_file: ".env".into(),
+        env_file: None,
         command: Vec::new(),
     };
     let mut args = args.iter();
@@ -81,7 +81,7 @@ fn options(args: &[String]) -> Result<Options, String> {
         match arg.as_str() {
             "--review-background" => options.review = true,
             "--profile" => options.profile = args.next().ok_or(USAGE)?.clone(),
-            "--env" => options.env_file = args.next().ok_or(USAGE)?.into(),
+            "--env" => options.env_file = Some(args.next().ok_or(USAGE)?.into()),
             "--" => break,
             "-h" | "--help" => return Err(USAGE.into()),
             _ => {
@@ -101,7 +101,7 @@ fn options(args: &[String]) -> Result<Options, String> {
 /// `quiet_signals`: leave Ctrl+C to the program, as a terminal run should.
 fn run(options: &Options, mut out: Out, err: Out, quiet_signals: bool) -> Result<i32, String> {
     let program = find_program(&options.command[0]).ok_or_else(|| format!("{} isn't a program KeyHandoff can find.", options.command[0]))?;
-    let pointers = pointers(&options.env_file);
+    let pointers = pointers(options.env_file.as_deref().unwrap_or(Path::new(".env")), options.env_file.is_some())?;
     let mut env: Vec<(String, Zeroizing<String>)> = Vec::new();
     let mut keys: Vec<(String, Zeroizing<String>)> = Vec::new();
     // Held open while the program runs: closing it ends the run.
@@ -156,33 +156,36 @@ fn run(options: &Options, mut out: Out, err: Out, quiet_signals: bool) -> Result
     let stderr = pump(child.stderr.take().expect("piped"), err, masker());
     drop(keys);
     let status = child.wait().map_err(|e| e.to_string())?;
-    let _ = stdout.join();
-    let _ = stderr.join();
-    let code = crate::os::exit_code(status);
+    let delivered = [stdout.join(), stderr.join()].into_iter().all(|r| matches!(r, Ok(Ok(()))));
+    let child_code = crate::os::exit_code(status);
+    let code = if !delivered && child_code == 0 { 1 } else { child_code };
     if let Some(mut conn) = _run {
         // No command output or environment values cross this channel.
         let _ = conn.write_all(&code.to_le_bytes());
+    }
+    if !delivered && child_code == 0 {
+        return Err("The command finished but its output could not be delivered. Check the destination before retrying.".into());
     }
     Ok(code)
 }
 
 /// Copy `from` to `to` through `masker`, on its own thread.
-fn pump(mut from: impl Read + Send + 'static, mut to: Out, mut masker: Masker) -> std::thread::JoinHandle<()> {
+fn pump(mut from: impl Read + Send + 'static, mut to: Out, mut masker: Masker) -> std::thread::JoinHandle<std::io::Result<()>> {
     std::thread::spawn(move || {
         let mut buf = Zeroizing::new(vec![0u8; 64 * 1024]);
         loop {
             match from.read(&mut buf) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
                 Ok(n) => {
-                    let masked = masker.push(&buf[..n]);
-                    if to.write_all(&masked).and_then(|()| to.flush()).is_err() {
-                        break;
-                    }
+                    to.write_all(&masker.push(&buf[..n]))?;
+                    to.flush()?;
                 }
             }
         }
-        let _ = to.write_all(&masker.finish());
-        let _ = to.flush();
+        to.write_all(&masker.finish())?;
+        to.flush()
     })
 }
 
@@ -212,43 +215,24 @@ fn ask(profile: &str, names: &[&str], argv: &[String], placeholders: bool, revie
 /// Variables whose value is a `handoff:` pointer, from the environment and
 /// the .env file, mapped to the key names. A variable already set to a real
 /// value is left alone, as the loaders do.
-pub(crate) fn pointers(env_file: &Path) -> BTreeMap<String, String> {
-    let mut pointers: BTreeMap<String, String> = std::env::vars()
-        .filter_map(|(var, value)| value.strip_prefix(PREFIX).map(|name| (var, name.trim().to_string())))
+pub(crate) fn pointers(env_file: &Path, required: bool) -> Result<BTreeMap<String, String>, String> {
+    let text = match std::fs::read_to_string(env_file) {
+        Ok(text) => Zeroizing::new(text),
+        Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => Zeroizing::new(String::new()),
+        Err(_) => return Err("Could not read the environment file. Check its path, permissions and UTF-8 encoding. Nothing ran.".into()),
+    };
+    let mut pointers: BTreeMap<String, String> = std::env::vars_os()
+        .filter_map(|(var, value)| Some((var.into_string().ok()?, value.to_str()?.strip_prefix(PREFIX)?.trim().to_string())))
         .collect();
-    for (var, value) in read_env(env_file) {
-        if let Some(name) = value.strip_prefix(PREFIX) {
-            if std::env::var_os(&var).is_none() {
-                pointers.insert(var, name.trim().to_string());
+    for entry in crate::envfile::assignments(&text)? {
+        if let Some(name) = entry.value.strip_prefix(PREFIX) {
+            if std::env::var_os(&entry.var).is_none() {
+                pointers.insert(entry.var, name.trim().to_string());
             }
         }
     }
-    pointers
-}
-
-/// `.env` lines, read the way the Python loader reads them.
-fn read_env(path: &Path) -> Vec<(String, String)> {
-    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let mut line = line.trim();
-        if let Some(rest) = line.strip_prefix("export ") {
-            line = rest.trim_start();
-        }
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((var, value)) = line.split_once('=') else { continue };
-        let (var, mut value) = (var.trim(), value.trim());
-        let bytes = value.as_bytes();
-        if bytes.len() >= 2 && bytes[0] == bytes[bytes.len() - 1] && (bytes[0] == b'"' || bytes[0] == b'\'') {
-            value = &value[1..value.len() - 1];
-        } else if let Some((before, _)) = value.split_once(" #") {
-            value = before.trim_end();
-        }
-        out.push((var.to_string(), value.to_string()));
-    }
-    out
+    if pointers.values().any(String::is_empty) { return Err("A handoff pointer has no key name. Nothing ran.".into()); }
+    Ok(pointers)
 }
 
 /// The full path of `name`: as given when it has a folder in it, else the
@@ -273,10 +257,63 @@ pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
 
     #[test]
+    fn explicit_files_and_conflicts_fail_before_launch() {
+        let file = std::env::temp_dir().join(format!("kh-file-check-{}", std::process::id()));
+        assert!(pointers(&file, true).is_err());
+        assert!(pointers(&file, false).is_ok());
+        assert!(pointers(&std::env::temp_dir(), true).is_err());
+        std::fs::write(&file, [0xff]).unwrap();
+        assert!(pointers(&file, true).is_err());
+        for tail in ["", "ordinary"] {
+            std::fs::write(&file, format!("KH_AUDIT=handoff:One\nKH_AUDIT={tail}")).unwrap();
+            assert!(pointers(&file, true).is_err());
+        }
+        std::fs::write(&file, "KH_AUDIT=\"handoff:One\" # note").unwrap();
+        assert_eq!(pointers(&file, true).unwrap()["KH_AUDIT"], "One");
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn output_errors_reach_the_runner() {
+        struct Full(bool);
+        impl Write for Full {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if self.0 { Ok(bytes.len()) } else { Err(std::io::Error::other("full")) }
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Err(std::io::Error::other("flush")) }
+        }
+        for flush in [false, true] {
+            let worker = pump(&b"sample"[..], Box::new(Full(flush)), Masker::new(std::iter::empty()));
+            assert!(worker.join().unwrap().is_err());
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn failed_delivery_cannot_report_success() {
+        struct Full;
+        impl Write for Full {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> { Err(std::io::Error::from_raw_os_error(112)) }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let file = std::env::temp_dir().join(format!("kh-output-{}", std::process::id()));
+        std::fs::write(&file, "").unwrap();
+        let mut opts = options(&["--env".into(), file.to_string_lossy().into_owned(), "--".into(),
+            std::env::var("COMSPEC").unwrap(), "/d".into(), "/c".into(), "echo sample".into()]).unwrap();
+        for stderr in [false, true] {
+            opts.command[3] = if stderr { "echo sample 1>&2" } else { "echo sample" }.into();
+            let (out, err): (Out, Out) = if stderr { (Box::new(std::io::sink()), Box::new(Full)) }
+                else { (Box::new(Full), Box::new(std::io::sink())) };
+            assert!(run(&opts, out, err, false).unwrap_err().contains("output"));
+        }
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
     fn process_pointer_wins_over_dotenv() {
         // Isolate the environment from tests running in parallel.
         if let Some(path) = std::env::var_os("KH_TEST_PRECEDENCE_FILE") {
-            let selected = pointers(Path::new(&path));
+            let selected = pointers(Path::new(&path), true).unwrap();
             assert_eq!(selected["KEY"], "EnvKey");
             assert_eq!(selected["FILE_ONLY"], "Fallback");
             return;

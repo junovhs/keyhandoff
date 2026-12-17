@@ -40,7 +40,7 @@ pub fn create_request(
     let expires_at = now.checked_add(ttl).ok_or(Error::InvalidField)?;
     let mut id = [0u8; 16];
     OsRng.try_fill_bytes(&mut id).map_err(|_| Error::Randomness)?;
-    let secret = StaticSecret::random_from_rng(OsRng);
+    let secret = StaticSecret::random();
     let one_time = PublicKey::from(&secret).to_bytes();
 
     let mut bytes = Vec::with_capacity(170 + name.len());

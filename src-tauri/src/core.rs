@@ -1214,7 +1214,7 @@ impl Handoff {
     /// nothing changes until [`Handoff::finish_import`].
     pub fn start_import(&self, file: &Path) -> Result<(), String> {
         let text = Zeroizing::new(fs::read_to_string(file).map_err(|e| format!("Couldn't read {}: {e}", display_name(file)))?);
-        let entries = crate::envfile::entries(&text);
+        let entries = crate::envfile::entries(&text)?;
         if entries.is_empty() {
             return Err(format!("{} has no values to import.", display_name(file)));
         }
@@ -1270,7 +1270,20 @@ impl Handoff {
         core.remember_keep(keep)?;
         let done: Vec<_> = chosen.iter().copied().zip(names.iter().map(String::as_str)).collect();
         let rewritten = crate::envfile::with_pointers(&import.text, &done);
+        // Never silently point at another key if a label cannot be represented.
+        let checked = crate::envfile::assignments(&rewritten)?;
+        for (entry, label) in &done {
+            let target = checked.iter().find(|e| e.var == entry.var)
+                .and_then(|e| e.value.strip_prefix("handoff:"));
+            if target != Some(*label) {
+                return Err("Keys saved. A key name cannot be represented safely. The file was left alone.".into());
+            }
+        }
+        let current = Zeroizing::new(fs::read_to_string(&import.file).map_err(|_| "Keys saved. Could not recheck the file.")?);
+        if *current != *import.text { return Err("Keys saved. The file changed and was left alone.".into()); }
         os::write_private(&import.file, rewritten.as_bytes()).map_err(|e| format!("Your keys are kept, but {name} couldn't be rewritten: {e}"))?;
+        let saved = Zeroizing::new(fs::read_to_string(&import.file).map_err(|_| "Keys saved. Could not verify the environment file.")?);
+        if *saved != *rewritten { return Err("Keys saved. The environment file changed. Check it before running.".into()); }
         core.import_receipt = Some(ImportReceipt {
             file: name,
             folder: import.file.parent().map(home_relative).unwrap_or_default(),
@@ -2133,13 +2146,12 @@ impl Core {
     /// servers are known (set on the key, or from its prefix), a fresh
     /// placeholder; for the rest, the key itself. Returns them, and the token
     /// the program's TLS hook asks with when there's a placeholder.
-    fn begin_run(&mut self, runner: &Peer, policies: Vec<KeyPolicy>, secrets: Vec<Secret>) -> (Vec<Secret>, Option<String>) {
+    fn begin_run(&mut self, runner: &Peer, policies: Vec<KeyPolicy>, secrets: Vec<Secret>, placeholders: Vec<Option<Zeroizing<String>>>) -> (Vec<Secret>, Option<String>) {
         let started = now();
         let mut values = Vec::with_capacity(secrets.len());
         let mut swaps = Vec::new();
-        for (policy, secret) in policies.into_iter().zip(secrets) {
+        for ((policy, secret), placeholder) in policies.into_iter().zip(secrets).zip(placeholders) {
             let KeyPolicy { label, hosts, ca } = policy;
-            let placeholder = (!hosts.is_empty() && runner.pid != 0).then(|| crate::placeholder::placeholder(secret.expose())).flatten();
             match placeholder {
                 Some(placeholder) => {
                     values.push(Secret::new(placeholder.as_bytes().to_vec()));
@@ -2182,6 +2194,14 @@ impl Core {
             .iter()
             .map(|&id| self.vault.secret(id).ok_or_else(|| "That key is no longer here.".to_string()))
             .collect::<Result<Vec<_>, _>>()?;
+        // Prepare every protected value before consuming any Once key.
+        let placeholders = policies.iter().zip(&secrets).map(|(policy, secret)| {
+            if policy.hosts.is_empty() || !runner.is_some_and(|p| p.pid != 0) {
+                return Ok(None);
+            }
+            crate::placeholder::placeholder(secret.expose()).map(Some)
+                .ok_or("Cannot create a protected stand-in. Check the key format. Nothing was released.")
+        }).collect::<Result<Vec<_>, _>>()?;
         let once: Vec<_> = self.vault.items().iter().filter(|i| i.keep == Keep::Once && ids.contains(&i.id)).map(|i| i.id).collect();
         if !once.is_empty() {
             for id in once {
@@ -2191,7 +2211,7 @@ impl Core {
             self.prune_approvals()?;
         }
         Ok(match runner {
-            Some(runner) => self.begin_run(runner, policies, secrets),
+            Some(runner) => self.begin_run(runner, policies, secrets, placeholders),
             None => (secrets, None),
         })
     }
@@ -3560,6 +3580,27 @@ mod tests {
         loader_gets_the_key_through_the_socket("node", "keyhandoff_env.mjs", ("check.mjs", script));
     }
 
+    #[test]
+    fn ambiguous_import_and_concurrent_edits_leave_existing_keys_and_file_alone() {
+        let me = app("ImportSafety");
+        let h = &me.handoff;
+        let file = me.data.join(".env");
+        let id = parse_id(&hold(&me, "Original", b"private_sample_original")).unwrap();
+        for invalid in ["KEY=first\r\nexport KEY=second\r\n", "KEY=\"first\nlast\""] {
+            fs::write(&file, invalid).unwrap();
+            assert!(h.start_import(&file).is_err());
+            assert_eq!(fs::read_to_string(&file).unwrap(), invalid);
+        }
+        fs::write(&file, "KEY=first").unwrap();
+        h.start_import(&file).unwrap();
+        fs::write(&file, "KEY=edited").unwrap();
+        assert!(h.finish_import(&["KEY".into()], Keep::Forever).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "KEY=edited");
+        assert_eq!(h.lock().vault.items().len(), 1);
+        assert_eq!(h.lock().vault.secret(id).unwrap().expose(), b"private_sample_original");
+        let _ = fs::remove_dir_all(me.data);
+    }
+
     /// FEAT-12: importing a .env seals the chosen values, reuses a key
     /// already kept with the same value, rewrites only those lines as
     /// pointers, and the pointers then give a program the same values.
@@ -4261,6 +4302,22 @@ mod tests {
         assert!(result.is_ok(), "a nonreading client held a worker indefinitely");
         #[cfg(unix)]
         let _ = fs::remove_file(os::key_socket(&profile));
+        let _ = fs::remove_dir_all(me.data);
+    }
+
+    #[test]
+    fn invalid_standin_does_not_consume_once_or_release_plaintext() {
+        let me = app("InvalidStandin");
+        let id = parse_id(&hold(&me, "Incomplete", b"sk-")).unwrap();
+        let runner = Peer { pid: std::process::id(), ..peer("/usr/bin/python3", "/tmp") };
+        {
+            let mut core = me.handoff.lock();
+            core.vault.set_hosts(id, vec!["private.example".into()], None);
+            core.vault.set_keep(id, Keep::Once);
+            assert!(core.release(&[id], Some(&runner)).is_err());
+            assert_eq!(core.vault.secret(id).unwrap().expose(), b"sk-");
+            assert!(core.runs.is_empty());
+        }
         let _ = fs::remove_dir_all(me.data);
     }
 
@@ -5732,7 +5789,7 @@ impl Scheduled {
         let mut args: Vec<String> = flags.into_iter().map(String::from).collect();
         args.extend(["-File".into(), script.into()]);
         let peer = Peer { pid: 0, program, folder: Some(folder.clone()), command: Some(self.args.clone()), args, agent: None };
-        let mapping = crate::run::pointers(&folder.join(".env"));
+        let mapping = crate::run::pointers(&folder.join(".env"), false)?;
         let mut names: Vec<_> = mapping.values().cloned().collect();
         names.sort();
         names.dedup();

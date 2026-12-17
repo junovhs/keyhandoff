@@ -34,19 +34,20 @@ export class KeyHandoffError extends Error {}
  * environment or from the .env file at `path`. A variable already set to a
  * real value is left alone. Resolves to the names of the variables set.
  */
-export async function load(path = ".env", profile = undefined, { mask = true } = {}) {
-  const pointers = {};
+export async function load(path = undefined, profile = undefined, { mask = true } = {}) {
+  const pointers = Object.create(null);
   for (const [name, value] of Object.entries(process.env)) {
     if (value.startsWith(PREFIX)) pointers[name] = value.slice(PREFIX.length).trim();
   }
   for (const [name, value] of readEnv(path)) {
-    if (value.startsWith(PREFIX) && !(name in process.env)) {
+    if (value.startsWith(PREFIX) && !Object.hasOwn(process.env, name)) {
       pointers[name] = value.slice(PREFIX.length).trim();
     }
   }
   const vars = Object.keys(pointers).sort();
   if (vars.length === 0) return [];
   const names = [...new Set(Object.values(pointers))].sort();
+  if (names.includes("")) throw new KeyHandoffError("A handoff pointer has no key name.");
   const reply = await ask(names, profile || process.env.KEYHANDOFF_PROFILE || "default");
   if ("error" in reply) throw new KeyHandoffError(reply.error);
   for (const name of vars) process.env[name] = reply.values[pointers[name]];
@@ -131,23 +132,33 @@ function maskOutput(values) {
 function* readEnv(path) {
   let text;
   try {
-    text = readFileSync(path, "utf8");
+    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(readFileSync(path ?? ".env"));
   } catch (e) {
-    if (e.code === "ENOENT") return;
-    throw e;
+    if (path === undefined && e.code === "ENOENT") return;
+    throw new KeyHandoffError("Could not read the environment file. Check the path, permissions and UTF-8 encoding.");
   }
-  for (let line of text.split(/\r?\n/)) {
-    line = line.trim();
-    if (line.startsWith("export ")) line = line.slice("export ".length).trimStart();
+  const seen = new Set();
+  for (const [index, raw] of text.split(/\r?\n/).entries()) {
+    const invalid = () => new KeyHandoffError("Check environment file line " + (index + 1) + " for an invalid or repeated assignment.");
+    if (/[\r\0\ufeff]/.test(raw)) throw invalid();
+    let line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    if (line.startsWith("export ")) line = line.slice(7).trimStart();
     const eq = line.indexOf("=");
-    if (!line || line.startsWith("#") || eq < 0) continue;
     const name = line.slice(0, eq).trim();
+    const key = process.platform === "win32" ? name.toUpperCase() : name;
+    if (eq < 1 || !/^[A-Za-z0-9_]+$/.test(name) || seen.has(key)) throw invalid();
+    seen.add(key);
     let value = line.slice(eq + 1).trim();
-    if (value.length >= 2 && value[0] === value.at(-1) && `'"`.includes(value[0])) {
-      value = value.slice(1, -1);
+    if (/^['"\x60]/.test(value)) {
+      const end = value.indexOf(value[0], 1);
+      const tail = value.slice(end + 1).trimStart();
+      if (end < 1 || (tail && !tail.startsWith("#"))) throw invalid();
+      value = value.slice(1, end);
     } else if (value.includes(" #")) {
       value = value.slice(0, value.indexOf(" #")).trimEnd();
     }
+    if (value.endsWith("\\")) throw invalid();
     yield [name, value];
   }
 }
