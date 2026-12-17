@@ -204,6 +204,8 @@ export interface AlertView {
 
 /** Before the vault opens: no passphrase yet, locked, or open. */
 export interface GateView {
+  overnight?: boolean;
+  open_automations?: boolean;
   state: "setup" | "locked" | "open";
   /** An older profile whose keys move behind the new passphrase. */
   migrating: boolean;
@@ -244,14 +246,32 @@ export const gateApi = {
 };
 
 /** The gate, refreshed whenever the core reports a change. */
-export function useGate(): GateView | null {
+// Subscribe before the initial read completes. A late response from an older
+// window state must never replace a newer response, especially after locking.
+function observeSnapshot<T>(read: () => Promise<T>, set: (value: T | null) => void) {
+  let active = true;
+  let sequence = 0;
+  const refresh = () => {
+    if (!active) return;
+    const ticket = ++sequence;
+    void read().then(
+      value => { if (active && ticket === sequence) set(value); },
+      () => { if (active && ticket === sequence) set(null); },
+    );
+  };
+  const off = listen("changed", refresh);
+  refresh();
+  return () => {
+    active = false;
+    void off.then(unlisten => unlisten());
+  };
+}
+
+export function useGate(retry: number): GateView | null {
   const [gate, setGate] = useState<GateView | null>(null);
   useEffect(() => {
-    const refresh = () => void gateApi.gate().then(setGate);
-    refresh();
-    const off = listen("changed", refresh);
-    return () => void off.then((f) => f());
-  }, []);
+    return observeSnapshot(gateApi.gate, setGate);
+  }, [retry]);
   return gate;
 }
 
@@ -321,15 +341,12 @@ export const api = {
 };
 
 /** The current view, refreshed whenever the core reports a change. */
-export function useView(open: boolean): View | null {
+export function useView(open: boolean, retry: number): View | null {
   const [view, setView] = useState<View | null>(null);
   useEffect(() => {
-    if (!open) return;
-    const refresh = () => void api.view().then(setView);
-    refresh();
-    const off = listen("changed", refresh);
-    return () => void off.then((f) => f());
-  }, [open]);
+    if (!open) { setView(null); return; }
+    return observeSnapshot(api.view, setView);
+  }, [open, retry]);
   return open ? view : null;
 }
 

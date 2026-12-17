@@ -7,6 +7,17 @@ export type Release = { date: string; title: string; notes: string[] };
 
 export const HISTORY: Release[] = [
   {
+    date: "2026-12-17",
+    title: "Safer imports and scheduled runs",
+    notes: [
+      "Repeated variables and incomplete values now stop an import. Check older .env files for leftover duplicate or multiline values.",
+      "Jobs stop before launch if a file you explicitly selected cannot be read. Replace older loader copies in your projects too.",
+      "Protected runs stop safely on incomplete provider keys. Your one-time key stays available.",
+      "If a command finishes but its output is lost, the runner reports a failure. Check the destination before retrying.",
+      "Large vaults open more efficiently. Existing keys and approvals stay in place.",
+    ],
+  },
+  {
     date: "2026-12-15",
     title: "Automations and Activity",
     notes: [

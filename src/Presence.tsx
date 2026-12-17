@@ -23,7 +23,7 @@ export function Presence({ show, children, fx = "rise", inMs = 360, outMs = 240 
       els.forEach((el) => void enter(el, fx, inMs));
       return;
     }
-    if (!mounted) return;
+    if (!mounted) { last.current = null; return; }
     if (reduced() || els.length === 0) { setMounted(false); return; }
     let live = true;
     const t = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--tempo")) || 1;

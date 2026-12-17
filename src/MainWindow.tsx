@@ -33,9 +33,18 @@ import { ArrowUpRight, Bot, Check, ChevronDown, Copy, Download, FileInput, Folde
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 export function MainWindow() {
-  const gate = useGate() as ReturnType<typeof useGate> & ({ overnight?: boolean; open_automations?: boolean } | null);
+  const [retry, setRetry] = useState(0);
+  const gate = useGate(retry);
   const open = gate?.state === "open" && !gate.recovery;
-  const view = useView(open);
+  const view = useView(open, retry);
+  const waiting = !gate || (open && !view);
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    setSlow(false);
+    if (!waiting) return;
+    const timer = window.setTimeout(() => setSlow(true), 4000);
+    return () => window.clearTimeout(timer);
+  }, [waiting, retry]);
   const stage = useRef<HTMLDivElement>(null);
   const [error, setError] = useState<string | null>(null);
   const shown = useRef(false);
@@ -44,11 +53,11 @@ export function MainWindow() {
     // The window starts hidden and is shown once React has rendered, so it
     // never flashes white. (No requestAnimationFrame here: webviews don't run
     // it while the window is hidden.)
-    if (!gate || shown.current) return;
+    if ((!gate && !slow) || shown.current) return;
     shown.current = true;
-    stagger(stage.current);
+    if (open && view) stagger(stage.current);
     void api.ready();
-  }, [gate]);
+  }, [gate, slow, open, view]);
 
   // Ctrl+V anywhere pastes a KeyHandoff file or message (Rust reads the clipboard).
   // Typing anywhere, "/" or Ctrl+F jumps to the key search.
@@ -132,7 +141,13 @@ export function MainWindow() {
         </button>
       </header>
       <main className="stage" ref={stage}>
-        <Presence show={Boolean(gate && !open)}>{gate && !open && <Gate gate={gate} />}</Presence>
+        {waiting && (
+          <div role="status" style={{ padding: 32, textAlign: "center" }}>
+            <p>{slow ? "Still waiting for KeyHandoff to respond." : "Opening KeyHandoff…"}</p>
+            {slow && <button className="btn" onClick={() => setRetry(n => n + 1)}>Try again</button>}
+          </div>
+        )}
+        {gate && !open && <Gate gate={gate} />}
         <Presence show={Boolean(view && !safeOn)}>{view && !safeOn && <Home view={view} run={run} onCard={() => void run(api.prepareCard())} onSend={() => setSending("pick")} onSettings={() => setSettings(true)} onCode={() => setCode(true)} />}</Presence>
       </main>
       {open && view && automations && !overlay && <AutomationDialog remembered={view.remembered} onSecurity={() => setSecurity(true)} onClose={() => setAutomations(false)} />}
