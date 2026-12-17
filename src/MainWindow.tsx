@@ -441,9 +441,9 @@ function HistoryDialog({ onClose }: { onClose: () => void }) {
         <button className="history-close" aria-label="Close" onClick={onClose}><X size={16} /></button>
       </header>
       <ol className="history-list">
-        {HISTORY.map((r, i) => <li key={r.date} className={i === 0 ? "latest" : ""}>
-          <time dateTime={r.date}>{day(r.date)}</time>
-          <h3>{r.title}{i === 0 && <span className="history-tag">Latest</span>}</h3>
+        {HISTORY.map(r => <li key={r.version} className={r.version === version ? "latest" : ""}>
+          <time dateTime={r.date}>{day(r.date)} · v{r.version}</time>
+          <h3>{r.title}{r.version === version && <span className="history-tag">Installed</span>}</h3>
           <ul>{r.notes.map(n => <li key={n}>{n}</li>)}</ul>
         </li>)}
       </ol>

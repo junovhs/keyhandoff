@@ -6,7 +6,19 @@ creates a draft once both are on `main`.
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-17
+
+### Version history and startup
+
+- Each section in Version history now shows the release date and version.
+  The app reads the same changelog as the release notes, including separate
+  entries for versions published on the same day.
+- If the vault is slow to respond, the window shows a waiting message and
+  a **Try again** button. You can retry without restarting KeyHandoff.
+
 ## [0.4.3] - 2026-12-17
+
+### Safer imports and scheduled runs
 
 - **Import without leaving old values behind.** Repeated variables and
   incomplete quotes stop the import before it changes the file. Correct
@@ -28,6 +40,8 @@ creates a draft once both are on `main`.
 
 ## [0.4.2] - 2026-12-15
 
+### Locked access and PowerShell permissions
+
 - **Find Allow while locked.** Approved Windows jobs now keep this control
   visible during setup. Open Security directly if needed. When a key blocks
   setup, the job explains which key and why.
@@ -38,6 +52,8 @@ creates a draft once both are on `main`.
   keys, custom host lists and private certificates remain blocked.
 
 ## [0.4.1] - 2026-12-15
+
+### Keep approved jobs running after unlock
 
 - **No weekly renewal for unchanged jobs.** In Automations, choose
   **Allow while locked** and confirm **Allow until revoked** once. Earlier
@@ -52,6 +68,8 @@ creates a draft once both are on `main`.
 
 ## [0.4.0] - 2026-12-15
 
+### Automations and Activity
+
 - **Automations.** Review scheduled PowerShell jobs on Windows, see the next
   run and previous result, and approve, pause or revoke access from the app.
   Remove older approvals even after the command or schedule has changed.
@@ -64,6 +82,8 @@ creates a draft once both are on `main`.
   History starts with this version. It cannot prove that a report arrived.
 
 ## [0.3.2] - 2026-12-15
+
+### Background job approvals
 
 - **Review a scheduled job without running it.** In a standalone terminal,
   add `--review-background` after `keyhandoff run` to see the command,
@@ -83,6 +103,8 @@ creates a draft once both are on `main`.
   systemd services with a terminal still count as background jobs.
 
 ## [0.3.1] - 2026-11-22
+
+### KeyHandoff for macOS
 
 KeyHandoff is still pre-release and has not had a security audit: use it with
 test keys.
@@ -117,6 +139,8 @@ then choose System Settings, Privacy & Security, Open Anyway (on macOS 14 or
 earlier, right-click it in Applications and choose Open).
 
 ## [0.2.0] - 2026-11-20
+
+### A new vault, teams and project keys
 
 KeyHandoff is still pre-release and has not had a security audit: use it with
 test keys.
@@ -153,6 +177,8 @@ test keys.
 - **Open source** under Apache 2.0.
 
 ## [0.1.0] - 2026-10-31
+
+### First desktop release
 
 The first build to install. KeyHandoff is pre-release and has not had a security
 audit: use it with test keys.
