@@ -51,6 +51,7 @@ export interface ProgramView {
   /** A background request whose keys you already allowed for this exact command and folder. */
   extends: boolean;
   session: string | null;
+  show_session_tip: boolean;
   session_image: string | null;
   /** `python3`, `node.exe`. */
   name: string;

@@ -156,6 +156,7 @@ pub struct SessionGrantView {
 
 /// A program waiting for Allow.
 struct ProgramAsk {
+    via_run: bool,
     review_background: bool,
     id: u64,
     peer: Peer,
@@ -292,6 +293,7 @@ pub struct SafeView {
 /// A program asking for kept keys, waiting for Allow.
 #[derive(Serialize, Debug, Clone, PartialEq)]
 pub struct ProgramView {
+    pub show_session_tip: bool,
     pub review_background: bool,
     pub id: u64,
     pub unattended: Option<&'static str>,
@@ -1466,7 +1468,7 @@ impl Handoff {
     }
 
     pub fn give(&self, peer: &Peer, names: &[String]) -> Result<Vec<Secret>, String> {
-        self.give_scoped(peer, names, None, false, self.unattended_origin(peer)).map(|(values, _)| values)
+        self.give_scoped(peer, names, None, None, self.unattended_origin(peer)).map(|(values, _)| values)
     }
 
     /// For `keyhandoff run`: an agent's session grant can count, and with
@@ -1479,7 +1481,7 @@ impl Handoff {
             process: os::agent_session(peer.pid, agent)?,
             folder: peer.folder.as_ref()?.canonicalize().ok()?,
         }));
-        self.give_scoped(peer, names, session, placeholders, unattended)
+        self.give_scoped(peer, names, session, Some(placeholders), unattended)
     }
 
     /// Review never enters the release path, even for an already approved job.
@@ -1504,7 +1506,7 @@ impl Handoff {
             let id = core.asks;
             core.program = Some(ProgramAsk {
                 id, peer: peer.clone(), keys: keys.clone(), session: None, unattended: None,
-                extends: false, review_background: true, reply,
+                via_run: false, extends: false, review_background: true, reply,
             });
             (id, keys, answer)
         };
@@ -1537,9 +1539,10 @@ impl Handoff {
         peer.unattended_origin()
     }
 
-    fn give_scoped(&self, peer: &Peer, names: &[String], session: Option<SessionScope>, for_run: bool, unattended: Option<&'static str>) -> Result<(Vec<Secret>, Option<String>), String> {
+    fn give_scoped(&self, peer: &Peer, names: &[String], session: Option<SessionScope>, run_placeholders: Option<bool>, unattended: Option<&'static str>) -> Result<(Vec<Secret>, Option<String>), String> {
         let session = session.filter(|_| unattended.is_none());
-        let runner = for_run.then_some(peer);
+        // None means a loader. Both runner modes may offer session guidance.
+        let runner = run_placeholders.unwrap_or(false).then_some(peer);
         let binding = peer.binding();
         let (ids, new, id, answer) = {
             let mut core = self.lock();
@@ -1569,7 +1572,7 @@ impl Handoff {
             // A background prompt never creates a lasting approval; it can only
             // extend ones a person's prompt made for this exact command.
             let extends = unattended.is_some() && peer.agent.is_none() && new.iter().all(|&k| core.approval(peer, binding, k).is_some());
-            core.program = Some(ProgramAsk { review_background: false, id, peer: peer.clone(), keys: new.clone(), session: session.clone(), unattended, extends, reply });
+            core.program = Some(ProgramAsk { via_run: run_placeholders.is_some(), review_background: false, id, peer: peer.clone(), keys: new.clone(), session: session.clone(), unattended, extends, reply });
             (ids, new, id, answer)
         };
         (self.notify)();
@@ -2333,6 +2336,7 @@ impl Core {
     fn program_view(&self, ask: &ProgramAsk) -> ProgramView {
         let labels = ask.keys.iter().filter_map(|id| self.vault.items().iter().find(|i| i.id == *id)).map(|i| i.label.clone());
         ProgramView {
+            show_session_tip: ask.via_run && ask.peer.agent.is_some() && ask.session.is_none() && ask.unattended.is_none(),
             id: ask.id,
             review_background: ask.review_background,
             unattended: ask.unattended,
@@ -3239,7 +3243,7 @@ mod tests {
 
     fn ask_from(h: &Arc<Handoff>, who: &Peer, key: &str, unattended: Option<&'static str>) -> std::thread::JoinHandle<Result<(Vec<Secret>, Option<String>), String>> {
         let (h, who, key) = (h.clone(), who.clone(), key.to_string());
-        std::thread::spawn(move || h.give_scoped(&who, &[key], None, false, unattended))
+        std::thread::spawn(move || h.give_scoped(&who, &[key], None, None, unattended))
     }
 
     /// A background request (a timer, cron, Task Scheduler) can't create a
@@ -3286,7 +3290,7 @@ mod tests {
         assert!(h.lock().approvals[0].background);
 
         // From then on it runs in the background with no prompt.
-        let (keys, _) = h.give_scoped(&script, &["Dialpad".into()], None, false, TIMER).unwrap();
+        let (keys, _) = h.give_scoped(&script, &["Dialpad".into()], None, None, TIMER).unwrap();
         assert_eq!(keys[0].expose(), KEY);
         assert!(h.view().program.is_none());
     }
@@ -3311,10 +3315,10 @@ mod tests {
         answer_when_asked(&h, Answer::AlwaysBackground);
         assert!(interactive.join().unwrap().is_ok());
         assert!(h.lock().approvals[0].background);
-        let (keys, _) = h.give_scoped(&job, &["Plaid".into()], None, false, TIMER).unwrap();
+        let (keys, _) = h.give_scoped(&job, &["Plaid".into()], None, None, TIMER).unwrap();
         assert_eq!(keys[0].expose(), KEY);
         // A person running it again isn't asked either.
-        assert!(h.give_scoped(&job, &["Plaid".into()], None, false, None).is_ok());
+        assert!(h.give_scoped(&job, &["Plaid".into()], None, None, None).is_ok());
 
         let must_ask_once_only = |who: &Peer, key: &str| {
             let pending = ask_from(&h, who, key, TIMER);
@@ -3413,6 +3417,7 @@ mod tests {
             let shown = asked(h);
             assert_eq!(shown.agent.as_deref(), Some("Codex"));
             assert_eq!(shown.unattended, origin);
+            assert!(!shown.show_session_tip);
             assert!(shown.session.is_none());
             assert!(!shown.extends);
             h.answer_request(shown.id, Answer::Once).unwrap();
@@ -3420,6 +3425,35 @@ mod tests {
             assert!(h.view().program.is_none());
         }
         assert!(h.lock().approvals.is_empty());
+    }
+
+    #[test]
+    fn codex_session_tip_is_only_for_unverified_interactive_runs() {
+        let me = app("Codex guidance");
+        let h = &me.handoff;
+        h.lock().vault.add("Demo", None, None, &Secret::new(KEY.to_vec()), Keep::Forever, now());
+        for (run, verified, origin, tip) in [
+            (Some(false), false, None, true),
+            (Some(true), false, None, true),
+            (None, false, None, false),
+            (Some(false), false, Some("scheduled task"), false),
+            (Some(false), true, None, false),
+        ] {
+            let mut agent = peer("python.exe", me.data.to_str().unwrap());
+            agent.agent = Some("Codex".into());
+            let session = verified.then(|| SessionScope {
+                process: os::AgentProcess { pid: 11, created: 42, image: "codex.exe".into() },
+                folder: me.data.clone(),
+            });
+            let service = h.clone();
+            let pending = std::thread::spawn(move || service.give_scoped(&agent, &["Demo".into()], session, run, origin));
+            let shown = asked(h);
+            assert_eq!(shown.show_session_tip, tip);
+            assert_eq!(shown.session.is_some(), verified);
+            h.answer_request(shown.id, Answer::Once).unwrap();
+            assert!(pending.join().unwrap().is_ok());
+        }
+        assert!(h.view().session_grants.is_empty());
     }
 
     /// Wait for a program to be asking, then answer it.

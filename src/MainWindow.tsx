@@ -688,14 +688,18 @@ function ProgramSheet({ program, run }: { program: ProgramView & { review_backgr
       <p className="help">
         {review ? (
           "Nothing runs now. This command can use these keys in this folder whenever KeyHandoff is unlocked, including scheduled runs. It may receive the actual values. A changed script asks again."
+        ) : agent && !program.session ? (
+          <>
+            {program.unattended && `Started by ${program.unattended}. `}
+            KeyHandoff can't tell {agent} chats apart here. Allow once covers only this request, so running it again asks again.
+            {program.show_session_tip && " For repeat runs, try keyhandoff run in a dedicated agent CLI. If KeyHandoff verifies the session, you can allow the listed keys in this folder for up to 30 minutes."}
+          </>
         ) : program.unattended ? (
           program.extends
             ? `Started by ${program.unattended}. You allowed this exact command in this folder yourself. Let it run in the background from now on? A changed script asks again.`
             : `Started by ${program.unattended}. Approval covers this request only. To let it run on its own, open a standalone terminal in this folder and add --review-background after keyhandoff run to review it without running it.`
         ) : agent ? (
-          <><Bot size={13} strokeWidth={2} aria-hidden className="inline-ico" /> {program.session
-            ? program.session + ". Allow any command from this session to use the listed keys in this folder for 30 minutes."
-            : agent + " has no verified dedicated session. Approval covers this request only."} Agent terminals cannot save background access, even when you type the command.</>
+          <><Bot size={13} strokeWidth={2} aria-hidden className="inline-ico" /> {program.session}. Allow any command from this session to use the listed keys in this folder for 30 minutes. Agent terminals cannot save background access, even when you type the command.</>
         ) : (
           "Always covers this exact command in this folder. A changed script asks again."
         )}
