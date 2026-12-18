@@ -672,6 +672,7 @@ function ProgramSheet({ program, run }: { program: ProgramView & { review_backgr
   useEffect(() => void enter(sheet.current, "rise", 360), [program.path, program.folder, program.command]);
   const one = program.keys.length === 1;
   const agent = program.agent;
+  const repeat = agent === "Codex repeat runner";
   const review = program.review_background;
   const [background, setBackground] = useState(false);
   useEffect(() => setBackground(false), [program.id]);
@@ -687,7 +688,7 @@ function ProgramSheet({ program, run }: { program: ProgramView & { review_backgr
       <div className="facts">
         <div className="fact" title="The exact command">
           <SquareTerminal size={17} strokeWidth={1.75} aria-hidden />
-          <span className="mono">{program.command ?? program.name}</span>
+          <span className="mono" style={repeat ? { whiteSpace: "pre-wrap", overflowWrap: "anywhere" } : undefined}>{program.command ?? program.name}</span>
         </div>
         <div className="fact" title="The folder it runs in">
           <Folder size={17} strokeWidth={1.75} aria-hidden />
@@ -703,6 +704,8 @@ function ProgramSheet({ program, run }: { program: ProgramView & { review_backgr
         {program.miss && approvalReasons[program.miss] && approvalReasons[program.miss] + " "}
         {review ? (
           "Nothing runs now. This command can use these keys in this folder whenever KeyHandoff is unlocked, including scheduled runs. It may receive the actual values. A changed script asks again."
+        ) : repeat ? (
+          <>{program.session}. This runner can rerun only the Python command above for up to 30 minutes. It receives real key values. Edits to the script or its dependencies by anyone can use or expose those keys. Anyone controlling this terminal can request another run. Choose Review access to revoke.</>
         ) : agent && !program.session ? (
           <>
             {program.unattended && `Started by ${program.unattended}. `}
@@ -728,14 +731,14 @@ function ProgramSheet({ program, run }: { program: ProgramView & { review_backgr
       {program.session_image && (
         <details className="help"><summary>Agent executable</summary><span className="mono">{program.session_image}</span></details>
       )}
-      {program.session && (
+      {program.session && !repeat && (
         <button className="quiet" onClick={() => void run(api.answer(program.id, "30min"))}>Allow only this command for 30 min</button>
       )}
       <span className="grow-space" />
       <div className="btn-row">
         <button className="btn secondary" onClick={() => void run(api.answer(program.id, "deny"))}>Deny</button>
         {!review && <button className="btn secondary" onClick={() => void run(api.answer(program.id, "once"))}>Allow once</button>}
-        {program.session && (
+        {program.session && !repeat && (
           <button className="btn primary grow" onClick={() => void run(api.answer(program.id, "session"))}>Allow for 30 minutes</button>
         )}
         {!review && !agent && !program.unattended && (
@@ -745,6 +748,9 @@ function ProgramSheet({ program, run }: { program: ProgramView & { review_backgr
           <button className="btn primary grow" onClick={() => void run(api.answer(program.id, "always-background"))}>{review ? "Always allow in the background" : "Allow in the background"}</button>
         )}
       </div>
+      {repeat && (
+        <button className="btn secondary" onClick={() => void run(api.answer(program.id, "30min"))}>Allow reruns with edits for 30 min</button>
+      )}
     </div>
   );
 }

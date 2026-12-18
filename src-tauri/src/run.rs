@@ -28,7 +28,7 @@ use zeroize::Zeroizing;
 use crate::mask::Masker;
 
 const PREFIX: &str = "handoff:";
-const USAGE: &str = "Usage: keyhandoff run [--review-background] [--profile NAME] [--env FILE] -- COMMAND [ARGS...]";
+const USAGE: &str = "Usage: keyhandoff run [--review-background | --repeat] [--profile NAME] [--env FILE] -- COMMAND [ARGS...]";
 
 /// Where a run's output goes; tests capture it.
 pub type Out = Box<dyn Write + Send>;
@@ -36,6 +36,7 @@ pub type Out = Box<dyn Write + Send>;
 #[derive(Debug, PartialEq, Eq)]
 struct Options {
     review: bool,
+    repeat: bool,
     profile: String,
     env_file: Option<PathBuf>,
     command: Vec<String>,
@@ -55,7 +56,7 @@ struct Reply {
 /// `keyhandoff run …` from a terminal; returns the exit code.
 pub fn main(args: &[String]) -> i32 {
     match options(args) {
-        Ok(options) => match run(&options, Box::new(std::io::stdout()), Box::new(std::io::stderr()), true) {
+        Ok(options) => match launch(&options) {
             Ok(code) => code,
             Err(error) => {
                 eprintln!("keyhandoff: {error}");
@@ -72,6 +73,7 @@ pub fn main(args: &[String]) -> i32 {
 fn options(args: &[String]) -> Result<Options, String> {
     let mut options = Options {
         review: false,
+        repeat: false,
         profile: std::env::var("KEYHANDOFF_PROFILE").unwrap_or_else(|_| "default".into()),
         env_file: None,
         command: Vec::new(),
@@ -79,6 +81,7 @@ fn options(args: &[String]) -> Result<Options, String> {
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--repeat" => options.repeat = true,
             "--review-background" => options.review = true,
             "--profile" => options.profile = args.next().ok_or(USAGE)?.clone(),
             "--env" => options.env_file = Some(args.next().ok_or(USAGE)?.into()),
@@ -91,17 +94,100 @@ fn options(args: &[String]) -> Result<Options, String> {
         }
     }
     options.command.extend(args.cloned());
-    if options.command.is_empty() {
+    if options.command.is_empty() || options.repeat && options.review {
         return Err(USAGE.into());
     }
     Ok(options)
 }
 
+fn launch(options: &Options) -> Result<i32, String> {
+    let execute = |fixed| execute_once(options, Box::new(std::io::stdout()), Box::new(std::io::stderr()), true, fixed);
+    if !options.repeat {
+        return execute(None);
+    }
+    use std::io::IsTerminal;
+    if !cfg!(windows) || !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+        return Err("--repeat requires an interactive Windows Codex desktop terminal.".into());
+    }
+    let fixed = fixed_command(options)?;
+    loop {
+        let code = execute(Some(&fixed))?;
+        if !rerun(code)? {
+            return Ok(code);
+        }
+    }
+}
+
+// A different challenge after each exit rejects prequeued lines. This is
+// input hygiene only. The broker authenticates the process on every run.
+pub(crate) fn rerun(code: i32) -> Result<bool, String> {
+    use rand_core::{OsRng, RngCore};
+    let expected = format!("run {:016x}", OsRng.next_u64());
+    eprintln!("KeyHandoff: exit {code}. Send {expected} followed by Enter to rerun, or quit to stop.");
+    let mut input = String::new();
+    std::io::stdin().lock().take(32).read_line(&mut input).map_err(|e| e.to_string())?;
+    Ok(input == format!("{expected}\n") || input == format!("{expected}\r\n"))
+}
+
+#[derive(PartialEq)]
+struct FixedCommand {
+    folder: PathBuf,
+    program: PathBuf,
+    executable_hash: [u8; 32],
+    script: PathBuf,
+    mapping: BTreeMap<String, String>,
+}
+
+fn fixed_command(options: &Options) -> Result<FixedCommand, String> {
+    let usage = "Use keyhandoff run --repeat -- python script.py (one script, no flags or extra arguments).";
+    let [name, script] = options.command.as_slice() else { return Err(usage.into()) };
+    let program = find_program(name).and_then(|p| p.canonicalize().ok()).ok_or(usage)?;
+    let script = Path::new(script).canonicalize().map_err(|_| usage)?;
+    if !matches!(program.file_name().and_then(|n| n.to_str()).map(str::to_ascii_lowercase).as_deref(), Some("python.exe" | "python3.exe"))
+        || !script.is_file() || script.extension().is_none_or(|ext| !ext.eq_ignore_ascii_case("py")) {
+        return Err(usage.into());
+    }
+    let mapping = pointers(options.env_file.as_deref().unwrap_or(Path::new(".env")), options.env_file.is_some())?;
+    if mapping.is_empty() {
+        return Err("No handoff pointers found. Nothing ran.".into());
+    }
+    Ok(FixedCommand {
+        folder: Path::new(".").canonicalize().map_err(|e| e.to_string())?,
+        executable_hash: crate::os::file_hash(&program).ok_or("Cannot verify Python.")?,
+        program, script, mapping,
+    })
+}
+
+#[cfg(test)]
+fn run(options: &Options, out: Out, err: Out, quiet_signals: bool) -> Result<i32, String> {
+    execute_once(options, out, err, quiet_signals, None)
+}
+
 /// Ask for the keys, start the command with them and mask its output.
 /// `quiet_signals`: leave Ctrl+C to the program, as a terminal run should.
-fn run(options: &Options, mut out: Out, err: Out, quiet_signals: bool) -> Result<i32, String> {
-    let program = find_program(&options.command[0]).ok_or_else(|| format!("{} isn't a program KeyHandoff can find.", options.command[0]))?;
-    let pointers = pointers(options.env_file.as_deref().unwrap_or(Path::new(".env")), options.env_file.is_some())?;
+fn execute_once(options: &Options, mut out: Out, err: Out, quiet_signals: bool, fixed: Option<&FixedCommand>) -> Result<i32, String> {
+    // Keep the verified executable from being overwritten or replaced
+    // while consent is pending and through CreateProcess.
+    #[cfg(windows)]
+    let _image = fixed.map(|original| {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(1).open(&original.program)
+    }).transpose().map_err(|_| "Cannot pin this Python executable.")?;
+    let check = || {
+        if let Some(original) = fixed {
+            if fixed_command(options)? != *original {
+                return Err("The command, folder or key mapping changed. Start a new runner.".to_string());
+            }
+        }
+        Ok(())
+    };
+    let (program, args, pointers) = if let Some(original) = fixed {
+        check()?;
+        (original.program.clone(), vec![original.script.to_str().ok_or("Invalid script path.")?.to_owned()], original.mapping.clone())
+    } else {
+        let program = find_program(&options.command[0]).ok_or_else(|| format!("{} isn't a program KeyHandoff can find.", options.command[0]))?;
+        (program, options.command[1..].to_vec(), pointers(options.env_file.as_deref().unwrap_or(Path::new(".env")), options.env_file.is_some())?)
+    };
     let mut env: Vec<(String, Zeroizing<String>)> = Vec::new();
     let mut keys: Vec<(String, Zeroizing<String>)> = Vec::new();
     // Held open while the program runs: closing it ends the run.
@@ -114,11 +200,11 @@ fn run(options: &Options, mut out: Out, err: Out, quiet_signals: bool) -> Result
         names.sort();
         names.dedup();
         let mut argv = vec![program.to_string_lossy().into_owned()];
-        argv.extend(options.command[1..].iter().cloned());
+        argv.extend(args.iter().cloned());
         let placeholders = crate::os::hooked(&program);
         #[cfg(test)]
         let placeholders = placeholders || std::env::var_os("KEYHANDOFF_TEST_PROXY_PORT").is_some();
-        let (mut reply, conn) = ask(&options.profile, &names, &argv, placeholders, options.review, &pointers)?;
+        let (mut reply, conn) = ask(&options.profile, &names, &argv, placeholders, options.review, &pointers, fixed.is_some())?;
         if options.review {
             if !reply.reviewed || !reply.values.is_empty() || reply.hook.is_some() {
                 return Err("Background approval was not confirmed. Update the KeyHandoff desktop app and try again.".into());
@@ -139,16 +225,17 @@ fn run(options: &Options, mut out: Out, err: Out, quiet_signals: bool) -> Result
         _run = Some(conn);
     }
 
+    check()?;
     let mut child = Command::new(&program)
-        .args(&options.command[1..])
+        .args(&args)
         .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-        .stdin(Stdio::inherit())
+        .stdin(if fixed.is_some() { Stdio::null() } else { Stdio::inherit() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("couldn't start {}: {e}", options.command[0]))?;
     drop(env);
-    if quiet_signals {
+    if quiet_signals && fixed.is_none() {
         crate::os::ignore_interrupts();
     }
     let masker = || Masker::new(keys.iter().map(|(name, value)| (name.as_str(), value.as_bytes())));
@@ -192,10 +279,12 @@ fn pump(mut from: impl Read + Send + 'static, mut to: Out, mut masker: Masker) -
 /// Ask the running app for `names`, naming the command that will get them.
 /// Returns the reply and the connection, which a run with placeholders holds.
 /// `placeholders`: the program can take placeholders, because the hook for it is loaded.
-fn ask(profile: &str, names: &[&str], argv: &[String], placeholders: bool, review: bool, mapping: &BTreeMap<String, String>) -> Result<(Reply, Box<dyn crate::os::KeyStream>), String> {
+fn ask(profile: &str, names: &[&str], argv: &[String], placeholders: bool, review: bool, mapping: &BTreeMap<String, String>, repeat: bool) -> Result<(Reply, Box<dyn crate::os::KeyStream>), String> {
     let mut conn = crate::os::connect_keys(profile).map_err(|_| "KeyHandoff isn't running. Open it and try again.".to_string())?;
     // Older servers reject a request without "names" instead of releasing keys.
-    let request = if review {
+    let request = if repeat {
+        serde_json::json!({ "repeat_names": names, "run": argv, "placeholders": placeholders, "mapping": mapping, "report": true })
+    } else if review {
         serde_json::json!({ "review_background": names, "run": argv })
     } else {
         serde_json::json!({ "names": names, "run": argv, "placeholders": placeholders, "mapping": mapping, "report": true })
@@ -390,6 +479,32 @@ pub(crate) mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn repeat_edits(folder: &Path, profile: String) {
+        let env = folder.join(".env");
+        let script = folder.join("demo.py");
+        std::fs::write(&env, "KH_DEMO=handoff:Demo\n").unwrap();
+        std::fs::write(&script, "pass").unwrap();
+        let opts = Options {
+            profile, env_file: Some(env.clone()), review: false, repeat: true,
+            command: vec!["python".into(), script.to_str().unwrap().into()],
+        };
+        let fixed = fixed_command(&opts).unwrap();
+        for edit in 0..100 {
+            let body = format!("import os, sys\nassert sys.stdin.read() == ''\nprint(os.environ['KH_DEMO'])\nprint('edit-{edit}')");
+            std::fs::write(&script, body).unwrap();
+            let capture = Capture::default();
+            let code = execute_once(&opts, Box::new(capture.clone()), Box::new(capture.clone()), false, Some(&fixed)).unwrap();
+            assert_eq!(code, 0);
+            let text = capture.0.lock().unwrap();
+            let text = String::from_utf8_lossy(&text);
+            assert!(text.contains(&format!("edit-{edit}")));
+            assert!(!text.contains("synthetic-repeat-value"));
+        }
+        std::fs::write(&env, "OTHER=handoff:Demo\n").unwrap();
+        assert!(execute_once(&opts, Box::new(std::io::sink()), Box::new(std::io::sink()), false, Some(&fixed)).unwrap_err().contains("changed"));
     }
 
     /// Not a test on its own: the end-to-end tests start this test binary

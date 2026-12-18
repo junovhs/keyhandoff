@@ -45,6 +45,7 @@ struct Ask {
     #[serde(default)]
     mapping: BTreeMap<String, String>,
     review_background: Option<Vec<String>>,
+    repeat_names: Option<Vec<String>>,
     #[serde(default)]
     names: Vec<String>,
     /// From `keyhandoff run`: the program, resolved to a full path, and its arguments.
@@ -94,7 +95,20 @@ enum Reply<'a> {
 
 /// Answer one program's connection.
 pub fn serve(handoff: &Handoff, peer: &Peer, mut stream: Box<dyn KeyStream>) {
-    let ask = read_ask(&mut *stream).ok();
+    let mut ask = read_ask(&mut *stream).ok();
+    // Keep names absent on the wire so an older broker or locked job
+    // endpoint cannot mistake this for a normal key request.
+    let mut repeat = None;
+    if let Some(a) = &mut ask {
+        if let Some(names) = a.repeat_names.take() {
+            if !a.names.is_empty() || !a.report || a.run.is_none() || a.review_background.is_some()
+                || a.hook.is_some() || a.alert.is_some() || a.swap.is_some() || a.mapping.is_empty() {
+                return refuse(stream, "Invalid repeat request.");
+            }
+            a.names = names;
+            repeat = Some(std::mem::take(&mut a.mapping));
+        }
+    }
     let mut run = None;
     let jobs = handoff.jobs();
     let audit = ask.as_ref().filter(|a| !a.names.is_empty() || a.review_background.is_some()).map(|a| {
@@ -130,7 +144,7 @@ pub fn serve(handoff: &Handoff, peer: &Peer, mut stream: Box<dyn KeyStream>) {
                 Err(error) => reply(&Reply::Error { error }),
             }
         }
-        Some(ask) if !ask.names.is_empty() && ask.names.len() <= MAX_NAMES => answer(handoff, peer, ask.names, ask.run, ask.placeholders, &mut run),
+        Some(ask) if !ask.names.is_empty() && ask.names.len() <= MAX_NAMES => answer(handoff, peer, ask.names, ask.run, ask.placeholders, repeat, &mut run),
         _ => reply(&Reply::Error { error: "KeyHandoff couldn't read the request.".into() }),
     };
     let sent = write_reply(&mut *stream, &reply).is_ok();
@@ -178,7 +192,7 @@ pub(crate) fn serve_locked(jobs: &crate::core::Jobs, runner: &Peer, mut stream: 
         let denied = "No matching overnight access. Review this job in Automations.";
         if runner.pid == 0 || runner.agent.is_some() || crate::os::agent(runner.pid).is_some() { return Err(denied.into()) }
         let ask = read_ask(&mut *stream).map_err(|_| denied)?;
-        if !ask.report || ask.placeholders || ask.hook.is_some() || ask.swap.is_some() || ask.alert.is_some() ||
+        if ask.repeat_names.is_some() || !ask.report || ask.placeholders || ask.hook.is_some() || ask.swap.is_some() || ask.alert.is_some() ||
             ask.review_background.is_some() || ask.names.is_empty() || ask.names.len() > MAX_NAMES { return Err(denied.into()) }
         let peer = running(runner, ask.run.ok_or(denied)?)?;
         let tasks = crate::core::scheduled(Some(runner.pid))?;
@@ -301,6 +315,7 @@ fn answer(
     names: Vec<String>,
     run: Option<Vec<String>>,
     placeholders: bool,
+    repeat: Option<BTreeMap<String, String>>,
     started: &mut Option<String>,
 ) -> Zeroizing<Vec<u8>> {
     let ran;
@@ -323,7 +338,16 @@ fn answer(
     };
     // Accept a bare name or the whole pointer.
     let names: Vec<String> = names.iter().map(|n| n.strip_prefix(PREFIX).unwrap_or(n).trim().to_string()).collect();
-    let released = if from_runner {
+    let released = if let Some(mapping) = repeat {
+        #[cfg(windows)]
+        let runner = asking.desktop_runner();
+        #[cfg(not(windows))]
+        let runner: Option<crate::os::AgentProcess> = None;
+        match runner {
+            Some(runner) => handoff.give_repeat(peer, &names, is_run, runner, &mapping),
+            None => Err("Cannot verify a foreground Codex Desktop runner. Use run without --repeat for one request.".into()),
+        }
+    } else if from_runner {
         handoff.give_run(peer, &names, is_run)
     } else {
         handoff.give(peer, &names).map(|secrets| (secrets, None))

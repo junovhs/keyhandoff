@@ -129,6 +129,7 @@ struct RunSwap {
 /// A verified agent process instance and the runner's resolved working directory.
 #[derive(Clone, PartialEq, Eq)]
 struct SessionScope {
+    repeat: Option<[u8; 32]>,
     process: os::AgentProcess,
     folder: PathBuf,
 }
@@ -1505,10 +1506,34 @@ impl Handoff {
     pub fn give_run(&self, peer: &Peer, names: &[String], placeholders: bool) -> Result<(Vec<Secret>, Option<String>), String> {
         let unattended = self.unattended_origin(peer);
         let session = peer.agent.as_deref().and_then(|agent| Some(SessionScope {
+            repeat: None,
             process: os::agent_session(peer.pid, agent)?,
             folder: peer.folder.as_ref()?.canonicalize().ok()?,
         }));
         self.give_scoped(peer, names, session, Some(placeholders), unattended)
+    }
+
+    pub(crate) fn give_repeat(&self, peer: &Peer, names: &[String], placeholders: bool, runner: os::AgentProcess, mapping: &Mapping) -> Result<(Vec<Secret>, Option<String>), String> {
+        use sha2::{Digest, Sha256};
+        let denied = "Cannot verify this Python rerun. Start a new foreground runner.";
+        if peer.agent.as_deref() != Some("Codex") || peer.pid != runner.pid || self.unattended_origin(peer).is_some() {
+            return Err(denied.into());
+        }
+        let folder = peer.folder.as_ref().and_then(|p| p.canonicalize().ok()).ok_or(denied)?;
+        let program = peer.program.canonicalize().map_err(|_| denied)?;
+        let [script] = peer.args.as_slice() else { return Err(denied.into()) };
+        let script = PathBuf::from(script);
+        if !script.is_absolute() || !script.is_file() || script.extension().is_none_or(|e| !e.eq_ignore_ascii_case("py"))
+            || script.canonicalize().map_err(|_| denied)? != script
+            || !matches!(program.file_name().and_then(|n| n.to_str()).map(str::to_ascii_lowercase).as_deref(), Some("python.exe" | "python3.exe")) {
+            return Err(denied.into());
+        }
+        // Only the script contents and its dependencies may change. No
+        // raw arguments or variable mappings are retained in the grant.
+        let image = os::file_hash(&program).ok_or(denied)?;
+        let descriptor = serde_json::to_vec(&(program, image, script, names, mapping, placeholders)).map_err(|_| denied)?;
+        let scope = SessionScope { process: runner, folder, repeat: Some(Sha256::digest(descriptor).into()) };
+        self.give_scoped(peer, names, Some(scope), Some(placeholders), None)
     }
 
     /// Reserve the only prompt under the same lock that installs it. Repeats
@@ -1602,7 +1627,7 @@ impl Handoff {
         let session = session.filter(|_| unattended.is_none());
         // None means a loader. Both runner modes may offer session guidance.
         let runner = run_placeholders.unwrap_or(false).then_some(peer);
-        let binding = peer.binding();
+        let binding = session.as_ref().and_then(|s| s.repeat).unwrap_or_else(|| peer.binding());
         let (ids, new, id, answer) = {
             let mut core = self.lock();
             let _ = core.tick();
@@ -1653,7 +1678,8 @@ impl Handoff {
                         core.allow(peer, binding, &new, answer == Answer::AlwaysBackground).and_then(|()| core.release(&ids, runner))
                     }
                     (Answer::AlwaysBackground, _, None) => core.extend_to_background(peer, binding, &new).and_then(|()| core.release(&ids, runner)),
-                    (Answer::Session | Answer::ForNow, Some(scope), Some(agent)) => {
+                    (Answer::Session | Answer::ForNow, Some(scope), Some(agent))
+                        if scope.repeat.is_none() || answer == Answer::ForNow => {
                         let released = core.release(&ids, runner)?;
                         core.grants.push(SessionGrant {
                             id, scope: scope.clone(), agent: agent.clone(), keys: new, recent: Vec::new(),
@@ -1746,6 +1772,7 @@ impl Handoff {
     pub(crate) fn check_fresh_approval_history(&self) {
         let mut core = self.lock();
         let scope = SessionScope {
+            repeat: None,
             process: os::AgentProcess { pid: 5, created: 3, image: "codex.exe".into() },
             folder: "test".into(),
         };
@@ -2483,10 +2510,12 @@ impl Core {
             session: ask.session.as_ref().map(|s| format!("{} · PID {}", ask.peer.agent.as_deref().unwrap_or("Agent"), s.process.pid)),
             name: display_name(&ask.peer.program),
             path: ask.peer.program.to_string_lossy().into_owned(),
-            command: ask.peer.command.clone(),
+            command: if ask.session.as_ref().is_some_and(|s| s.repeat.is_some()) {
+                Some(format!(r#""{}" "{}""#, ask.peer.program.display(), ask.peer.args[0]))
+            } else { ask.peer.command.clone() },
             folder: ask.peer.folder.as_deref().map(home_relative),
             keys: labels.collect(),
-            agent: ask.peer.agent.clone(),
+            agent: if ask.session.as_ref().is_some_and(|s| s.repeat.is_some()) { Some("Codex repeat runner".into()) } else { ask.peer.agent.clone() },
         }
     }
 
@@ -3580,6 +3609,7 @@ mod tests {
             let mut agent = peer("python.exe", me.data.to_str().unwrap());
             agent.agent = Some("Codex".into());
             let session = verified.then(|| SessionScope {
+                repeat: None,
                 process: os::AgentProcess { pid: 11, created: 42, image: "codex.exe".into() },
                 folder: me.data.clone(),
             });
@@ -3594,6 +3624,96 @@ mod tests {
         assert!(h.view().session_grants.is_empty());
     }
 
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "run this test exe directly under Codex Desktop with Python on PATH"]
+    fn dedicated_repeat_python_pipe() {
+        let me = app("RepeatPipe");
+        let h = &me.handoff;
+        h.lock().vault.add("Demo", None, None, &Secret::new(b"synthetic-repeat-value".to_vec()), Keep::Forever, now());
+        let profile = format!("test-{}", OsRng.next_u64());
+        let served = h.clone();
+        os::listen_for_keys(&profile, Arc::new(move |mut peer, stream| {
+            // The test harness owns argv. Keep the actual pipe process,
+            // image, ancestry, cwd and creation time for every launch.
+            assert_eq!(peer.pid, std::process::id());
+            peer.args = vec!["run".into(), "--repeat".into()];
+            crate::pointer::serve(&served, &peer, stream)
+        })).unwrap();
+        let dir = me.data.clone();
+        let edits = std::thread::spawn(move || crate::run::tests::repeat_edits(&dir, profile));
+        let shown = asked(h);
+        assert_eq!(shown.agent.as_deref(), Some("Codex repeat runner"));
+        h.answer_request(shown.id, Answer::ForNow).unwrap();
+        for _ in 0..3000 {
+            if edits.is_finished() { break; }
+            assert!(h.view().program.is_none(), "another prompt during edits");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(edits.is_finished());
+        edits.join().unwrap();
+        assert_eq!(h.lock().asks, shown.id);
+    }
+
+    #[test]
+    fn dedicated_repeat_survives_edits_only_within_one_runner() {
+        let me = app("Repeat");
+        let h = &me.handoff;
+        h.lock().vault.add("Demo", None, None, &Secret::new(KEY.to_vec()), Keep::Forever, now());
+        let folder = me.data.canonicalize().unwrap();
+        let exe = folder.join("python.exe");
+        let script = folder.join("report.py");
+        std::fs::write(&exe, b"fixture").unwrap();
+        std::fs::write(&script, b"pass").unwrap();
+        let mut p = peer(exe.to_str().unwrap(), folder.to_str().unwrap());
+        p.args = vec![script.to_str().unwrap().into()];
+        p.agent = Some("Codex".into());
+        let runner = os::AgentProcess { pid: p.pid, created: 10, image: "keyhandoff.exe".into() };
+        let mapping = Mapping::from([("TEST_KEY".into(), "Demo".into())]);
+        let request = |p: &Peer, process: &os::AgentProcess, mapping: &Mapping, answer: Option<Answer>| {
+            let (service, p, process, mapping) = (h.clone(), p.clone(), process.clone(), mapping.clone());
+            let pending = std::thread::spawn(move || service.give_repeat(&p, &["Demo".into()], false, process, &mapping));
+            if let Some(answer) = answer {
+                let shown = asked(h);
+                assert_eq!(shown.agent.as_deref(), Some("Codex repeat runner"));
+                h.answer_request(shown.id, answer).unwrap();
+            } else {
+                for _ in 0..400 {
+                    if pending.is_finished() { break; }
+                    assert!(h.view().program.is_none(), "unexpected repeat prompt");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(pending.is_finished());
+            }
+            assert_eq!(pending.join().unwrap().is_ok(), answer != Some(Answer::Deny));
+        };
+        request(&p, &runner, &mapping, Some(Answer::Once));
+        assert!(h.view().session_grants.is_empty());
+        request(&p, &runner, &mapping, Some(Answer::ForNow));
+        for edit in 0..100 {
+            std::fs::write(&script, format!("print({edit})")).unwrap();
+            request(&p, &runner, &mapping, None);
+        }
+        let mut other = p.clone();
+        other.folder = Some(folder.parent().unwrap().to_owned());
+        request(&other, &runner, &mapping, Some(Answer::Deny));
+        other = p.clone();
+        other.args = vec![folder.join("other.py").to_str().unwrap().into()];
+        std::fs::write(&other.args[0], "pass").unwrap();
+        request(&other, &runner, &mapping, Some(Answer::Deny));
+        let mut sibling = runner.clone();
+        sibling.created += 1;
+        request(&p, &sibling, &mapping, Some(Answer::Deny));
+        request(&p, &runner, &Mapping::from([("OTHER".into(), "Demo".into())]), Some(Answer::Deny));
+        std::fs::write(&exe, b"replacement").unwrap();
+        request(&p, &runner, &mapping, Some(Answer::Deny));
+        std::fs::write(&exe, b"fixture").unwrap();
+        h.revoke_session(h.view().session_grants[0].id);
+        request(&p, &runner, &mapping, Some(Answer::ForNow));
+        h.lock().grants[0].expires = Instant::now();
+        request(&p, &runner, &mapping, Some(Answer::Deny));
+    }
+
     #[test]
     fn approval_misses_follow_the_runner_without_granting_access() {
         use ApprovalMiss::*;
@@ -3605,6 +3725,7 @@ mod tests {
         let mut agent = peer("python.exe", me.data.to_str().unwrap());
         agent.agent = Some("Codex".into());
         let scope = SessionScope {
+            repeat: None,
             process: os::AgentProcess { pid: 42, created: 10, image: "codex.exe".into() },
             folder: me.data.clone(),
         };

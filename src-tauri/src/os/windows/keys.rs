@@ -308,13 +308,53 @@ fn is_dedicated_cli(name: &str, argv: &[String]) -> bool {
 ///
 /// Identify a dedicated interactive CLI process. A desktop host or app-server
 /// can multiplex chats in one process and cannot establish this scope.
-pub fn agent_session(mut pid: u32, expected: &str) -> Option<AgentProcess> {
+pub fn agent_session(pid: u32, expected: &str) -> Option<AgentProcess> {
+    walk_session(pid, expected, false)
+}
+
+impl Peer {
+    /// The desktop host is shared. Return the pinned pipe client's identity,
+    /// never the app-server or ChatGPT PID. Unknown launch chains fail closed.
+    pub(crate) fn desktop_runner(&self) -> Option<AgentProcess> {
+        if self.agent.as_deref() != Some("Codex") || self.unattended_origin().is_some()
+            || self.args.first()?.as_str() != "run" || !self.args.iter().skip(1).take_while(|s| *s != "--").any(|s| s == "--repeat") {
+            return None;
+        }
+        let runner = walk_session(self.pid, "Codex", true)?;
+        (runner.image == self.program).then_some(runner)
+    }
+}
+
+fn desktop_host(argv: &[String]) -> bool {
+    let mut args = argv.iter().skip(1);
+    loop {
+        match args.next().map(String::as_str) {
+            Some("-c" | "--config") if args.next().is_some() => continue,
+            Some("app-server") => return true,
+            _ => return false,
+        }
+    }
+}
+
+#[test]
+fn dedicated_repeat_accepts_only_the_desktop_subcommand() {
+    let host = |line: &str| desktop_host(&split_command_line(line));
+    assert!(host("codex.exe -c fixture=true app-server --analytics-default-enabled"));
+    assert!(host("codex.exe app-server"));
+    assert!(!host("codex.exe exec app-server"));
+    assert!(!host("codex.exe -c app-server"));
+    assert!(!host("codex.exe"));
+}
+
+fn walk_session(mut pid: u32, expected: &str, desktop: bool) -> Option<AgentProcess> {
     use ::windows::Win32::Foundation::FILETIME;
     use ::windows::Win32::System::Threading::GetProcessTimes;
 
     let mut pinned = Vec::new();
     let mut child_birth = u64::MAX;
-    for _ in 0..64 {
+    let mut runner = None;
+    let mut session_id = 0;
+    for depth in 0..64 {
         let owned = open_process(pid)?;
         let handle = HANDLE(owned.as_raw_handle());
         pinned.push(owned);
@@ -329,6 +369,25 @@ pub fn agent_session(mut pid: u32, expected: &str) -> Option<AgentProcess> {
         let argv = split_command_line(&parameter_string(handle, 0x70)?);
         if argv.is_empty() {
             return None;
+        }
+        if desktop {
+            use ::windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+            let mut session = 0;
+            unsafe { ProcessIdToSessionId(pid, &mut session) }.ok()?;
+            if session == 0 || (depth > 0 && session != session_id) {
+                return None;
+            }
+            session_id = session;
+            match depth {
+                0 => runner = Some(AgentProcess { pid, created: birth, image }),
+                1 if name.eq_ignore_ascii_case("pwsh.exe") || name.eq_ignore_ascii_case("powershell.exe") => (),
+                2 if name.eq_ignore_ascii_case("codex.exe") && desktop_host(&argv) => (),
+                3 if name.eq_ignore_ascii_case("ChatGPT.exe") => return runner,
+                _ => return None,
+            }
+            child_birth = birth;
+            pid = process_info(handle)?.InheritedFromUniqueProcessId.try_into().ok()?;
+            continue;
         }
         if let Some(agent) = super::super::agent_named(name) {
             if agent != expected || !(name.eq_ignore_ascii_case("codex.exe") || name.eq_ignore_ascii_case("claude.exe")) {
@@ -504,4 +563,18 @@ fn read_into<T>(process: HANDLE, at: usize, out: &mut [T]) -> Option<()> {
     // SAFETY: `out` is `size` writable bytes; the read is checked by the OS.
     unsafe { ReadProcessMemory(process, at as *const c_void, out.as_mut_ptr().cast(), size, Some(&mut got)) }.ok()?;
     (got == size).then_some(())
+}
+
+/// Run the test executable directly from a dedicated desktop terminal.
+/// No broker, vault, profiles, or keys involved.
+#[test]
+#[ignore = "requires a foreground Codex Desktop TTY"]
+fn dedicated_repeat_console() {
+    use std::io::IsTerminal;
+    assert!(std::io::stdin().is_terminal() && std::io::stderr().is_terminal());
+    let pid = std::process::id();
+    let who = walk_session(pid, "Codex", true).expect("desktop chain");
+    assert_eq!(who.pid, pid);
+    assert_eq!(agent(pid).as_deref(), Some("Codex"));
+    assert!(crate::run::rerun(0).unwrap());
 }
