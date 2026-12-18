@@ -699,6 +699,7 @@ function ProgramSheet({ program, run }: { program: ProgramView & { review_backgr
         </div>
       </div>
       <p className="help">
+        {program.repeats_blocked && <strong role="status">KeyHandoff refused repeat requests. They will receive no keys from this prompt. </strong>}
         {program.miss && approvalReasons[program.miss] && approvalReasons[program.miss] + " "}
         {review ? (
           "Nothing runs now. This command can use these keys in this folder whenever KeyHandoff is unlocked, including scheduled runs. It may receive the actual values. A changed script asks again."

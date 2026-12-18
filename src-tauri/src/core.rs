@@ -173,6 +173,8 @@ struct EndedGrant {
 
 /// A program waiting for Allow.
 struct ProgramAsk {
+    repeats_blocked: bool,
+    binding: [u8; 32],
     via_run: bool,
     miss: Option<ApprovalMiss>,
     review_background: bool,
@@ -246,6 +248,8 @@ struct Core {
     tripwire: Tripwire,
     program: Option<ProgramAsk>,
     asks: u64,
+    // Refusal only. A PID never identifies a grant or receives another request's reply.
+    recent_prompts: std::collections::VecDeque<(u32, Instant)>,
     /// A .env file chosen for import, until imported or closed. Its values
     /// stay here; the screens get the variable names.
     import: Option<EnvImport>,
@@ -312,6 +316,7 @@ pub struct SafeView {
 /// A program asking for kept keys, waiting for Allow.
 #[derive(Serialize, Debug, Clone, PartialEq)]
 pub struct ProgramView {
+    pub repeats_blocked: bool,
     pub miss: Option<ApprovalMiss>,
     pub show_session_tip: bool,
     pub review_background: bool,
@@ -527,6 +532,7 @@ impl Handoff {
             runs: Vec::new(),
             tripwire,
             program: None,
+            recent_prompts: Default::default(),
             asks: OsRng.next_u64() >> 13,
             import: None,
             import_receipt: None,
@@ -1505,6 +1511,40 @@ impl Handoff {
         self.give_scoped(peer, names, session, Some(placeholders), unattended)
     }
 
+    /// Reserve the only prompt under the same lock that installs it. Repeats
+    /// get no channel and cannot receive the pending request's answer.
+    fn reserve_prompt<'a>(&self, mut core: MutexGuard<'a, Core>, peer: &Peer, binding: [u8; 32]) -> Result<MutexGuard<'a, Core>, String> {
+        if let Some(ask) = &mut core.program {
+            let same_process = peer.pid != 0 && peer.pid == ask.peer.pid;
+            let same_command = binding == ask.binding && peer.program == ask.peer.program && peer.folder == ask.peer.folder;
+            if same_process || same_command {
+                if !ask.repeats_blocked {
+                    ask.repeats_blocked = true;
+                    drop(core);
+                    (self.notify)();
+                }
+                return Err("KeyHandoff refused a repeat request while approval is pending.".into());
+            }
+            return Err("KeyHandoff is asking about another program. Try again in a moment.".into());
+        }
+        // Also catch a burst across quick answers. Only throttle requests
+        // needing a prompt, and never group unknown process IDs together.
+        if peer.pid != 0 {
+            let now = Instant::now();
+            while core.recent_prompts.front().is_some_and(|(_, at)| now.duration_since(*at) >= Duration::from_secs(1)) {
+                core.recent_prompts.pop_front();
+            }
+            if core.recent_prompts.iter().any(|(pid, _)| *pid == peer.pid) {
+                return Err("Too many approval requests from this process. Try again in a second.".into());
+            }
+            if core.recent_prompts.len() >= 128 {
+                core.recent_prompts.pop_front();
+            }
+            core.recent_prompts.push_back((peer.pid, now));
+        }
+        Ok(core)
+    }
+
     /// Review never enters the release path, even for an already approved job.
     pub fn review_background(&self, peer: &Peer, names: &[String]) -> Result<(), String> {
         if let Some(agent) = &peer.agent {
@@ -1517,16 +1557,14 @@ impl Handoff {
         let (id, keys, answer) = {
             let mut core = self.lock();
             let _ = core.tick();
-            if core.program.is_some() {
-                return Err("KeyHandoff is asking about another program. Try again in a moment.".into());
-            }
             let keys = names.iter().map(|n| core.vault.find(n).ok_or_else(|| format!("No kept key is named {n}.")))
                 .collect::<Result<Vec<_>, _>>()?;
+            let mut core = self.reserve_prompt(core, peer, binding)?;
             let (reply, answer) = mpsc::channel();
             core.asks += 1;
             let id = core.asks;
             core.program = Some(ProgramAsk {
-                id, peer: peer.clone(), keys: keys.clone(), session: None, unattended: None,
+                repeats_blocked: false, binding, id, peer: peer.clone(), keys: keys.clone(), session: None, unattended: None,
                 via_run: false, miss: None, extends: false, review_background: true, reply,
             });
             (id, keys, answer)
@@ -1584,9 +1622,7 @@ impl Handoff {
                 }
                 return Ok(released);
             }
-            if core.program.is_some() {
-                return Err("KeyHandoff is asking about another program. Try again in a moment.".into());
-            }
+            let mut core = self.reserve_prompt(core, peer, binding)?;
             let (reply, answer) = mpsc::channel();
             core.asks += 1;
             let id = core.asks;
@@ -1596,7 +1632,7 @@ impl Handoff {
             let mut reasons = new.iter().map(|&key| core.approval_miss(peer, session.as_ref(), binding, key, unattended.is_some()));
             let first = reasons.next().expect("nonempty set of unapproved keys");
             let miss = if reasons.any(|reason| reason != first) { ApprovalMiss::Mixed } else { first };
-            core.program = Some(ProgramAsk { miss: Some(miss), via_run: run_placeholders.is_some(), review_background: false, id, peer: peer.clone(), keys: new.clone(), session: session.clone(), unattended, extends, reply });
+            core.program = Some(ProgramAsk { repeats_blocked: false, binding, miss: Some(miss), via_run: run_placeholders.is_some(), review_background: false, id, peer: peer.clone(), keys: new.clone(), session: session.clone(), unattended, extends, reply });
             (ids, new, id, answer)
         };
         (self.notify)();
@@ -2436,6 +2472,7 @@ impl Core {
     fn program_view(&self, ask: &ProgramAsk) -> ProgramView {
         let labels = ask.keys.iter().filter_map(|id| self.vault.items().iter().find(|i| i.id == *id)).map(|i| i.label.clone());
         ProgramView {
+            repeats_blocked: ask.repeats_blocked,
             miss: ask.miss,
             show_session_tip: ask.via_run && ask.peer.agent.is_some() && ask.session.is_none() && ask.unattended.is_none(),
             id: ask.id,
@@ -3602,6 +3639,50 @@ mod tests {
         h.lock().grants[0].expires = Instant::now();
         request(&agent, Some(scope.clone()), first, None, Expired, Answer::Deny);
         request(&agent, Some(scope.clone()), &["First", "Second"], None, Mixed, Answer::Deny);
+    }
+
+    #[test]
+    fn a_burst_gets_one_prompt_and_only_the_first_request_can_be_approved() {
+        let me = app("Burst");
+        let h = &me.handoff;
+        for label in ["First", "Second"] {
+            h.lock().vault.add(label, None, None, &Secret::new(KEY.to_vec()), Keep::Forever, now());
+        }
+        let mut script = peer("python.exe", me.data.to_str().unwrap());
+        script.pid = 123;
+        let first = ask_from(h, &script, "First", None);
+        let shown = asked(h);
+        assert!(!shown.repeats_blocked);
+        for i in 1..100 {
+            let name = if i % 2 == 0 { "First" } else { "Second" };
+            let refused = h.give_scoped(&script, &[name.into()], None, Some(false), None);
+            assert!(matches!(refused, Err(e) if e.contains("repeat request")));
+        }
+        let current = asked(h);
+        assert!(current.repeats_blocked);
+        assert_eq!(current.id, shown.id);
+        assert_eq!(current.keys, ["First"]);
+        h.answer_request(shown.id, Answer::Once).unwrap();
+        assert_eq!(first.join().unwrap().unwrap().0.len(), 1);
+        assert!(h.lock().approvals.is_empty());
+
+        // Model a fast answer without tying the test to machine speed.
+        h.lock().recent_prompts.back_mut().unwrap().1 = Instant::now();
+        assert!(matches!(h.give_scoped(&script, &["Second".into()], None, None, None),
+            Err(e) if e.contains("Too many")));
+        assert!(h.view().program.is_none());
+        let mut unrelated = script.clone();
+        unrelated.pid += 1;
+        let job = ask_from(h, &unrelated, "Second", Some("timer"));
+        let next = asked(h);
+        assert_ne!(next.id, shown.id);
+        assert!(!next.repeats_blocked);
+        h.answer_request(next.id, Answer::Deny).unwrap();
+        assert!(job.join().unwrap().is_err());
+        h.lock().recent_prompts.front_mut().unwrap().1 = Instant::now() - Duration::from_secs(2);
+        let retry = ask_from(h, &script, "Second", None);
+        h.answer_request(asked(h).id, Answer::Deny).unwrap();
+        assert!(retry.join().unwrap().is_err());
     }
 
     /// Wait for a program to be asking, then answer it.

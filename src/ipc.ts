@@ -45,6 +45,7 @@ export interface SafeView {
 
 /** A program asking for kept keys, waiting for Allow. */
 export interface ProgramView {
+  repeats_blocked: boolean;
   id: number;
   /** What started it when no person did ("a systemd user service or timer"). */
   unattended: string | null;
