@@ -12,7 +12,7 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("run") => std::process::exit(keyhandoff_lib::run_command(&args[1..])),
         Some("-h" | "--help" | "help") => {
-            println!("Usage:\n  keyhandoff run [--profile NAME] [--env FILE] -- COMMAND [ARGS...]\n  keyhandoff [FILE...]    open KeyHandoff");
+            println!("Usage:\n  keyhandoff run [--review-background | --repeat] [--profile NAME] [--env FILE] -- COMMAND [ARGS...]\n  keyhandoff [FILE...]    open KeyHandoff");
         }
         _ => match app() {
             Some(app) => {

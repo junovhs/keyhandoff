@@ -243,7 +243,7 @@ export const reference: DocReference = {
           fields: [
             { title: "Options", fields: [
               { name: "run --review-background", type: "flag", description: "Review background access without launching the command or releasing keys. Keep the scheduled command unchanged." },
-              { name: "run --repeat", type: "flag", description: "Unreleased (unavailable in 0.4.4). In an interactive Windows Codex desktop terminal, run only `python script.py` with no flags or extra arguments. See [repeat runs](#keyhandoff-run)." },
+              { name: "run --repeat", type: "flag", description: "Unreleased (unavailable in 0.4.4). On Windows, use one Python script without flags or extra arguments. In the Claude Desktop Code tab, repeat the full command for each run in the same verified worker and session. In Codex desktop, use the challenge in the original interactive terminal. See [repeat runs](#keyhandoff-run)." },
               { name: "run --env FILE", type: "path", description: "Read the selected file in addition to inherited pointers. An explicitly named file must be readable. The implicit .env may be absent." },
               { name: "--automations", type: "desktop flag", description: "Open the Automations view for scheduled Windows tasks." },
               { name: "--profile NAME", type: "profile name", default: "default", description: "Use the matching identity and vault. For run, pass the name as the following argument." },

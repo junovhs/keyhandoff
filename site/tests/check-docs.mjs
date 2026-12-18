@@ -44,10 +44,14 @@ for (const [route, { html }] of pages) {
   }
 }
 const reference = pages.get("/docs/reference/").html;
+const windowsHelp = read("../src-tauri/src/bin/keyhandoff-cli.rs");
 for (const flag of ["--env", "--review-background", "--repeat", "--profile"]) {
-  assert(read("../src-tauri/src/run.rs").includes('"' + flag + '"') && reference.includes(flag), "Runner reference drift " + flag);
+  assert(read("../src-tauri/src/run.rs").includes('"' + flag + '"') && windowsHelp.includes(flag) && reference.includes(flag), "Runner reference drift " + flag);
 }
 const example = "keyhandoff run --repeat -- python script.py";
 const guide = pages.get("/docs/keyhandoff-run/").html.replace(/<[^>]*>/g, "");
 assert(read("../src-tauri/src/run.rs").includes(example) && guide.includes(example), "Repeat example differs from CLI usage");
+for (const page of [guide, reference]) {
+  assert(page.includes("worker and session") && page.includes("challenge"), "Explain both Windows repeat modes");
+}
 console.log("Verified desktop version " + version + ", CLI options and internal links on " + pages.size + " pages.");
