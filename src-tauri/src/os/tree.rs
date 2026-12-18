@@ -28,6 +28,16 @@ pub trait ProcessTable {
     fn started(&self, pid: u32) -> Option<u64>;
 }
 
+/// Package paths on Windows use backslashes. Script names are detection
+/// hints only and must never let a wrapper inherit an outer CLI's grant.
+pub(super) fn agent_argument(arg: &str) -> Option<String> {
+    let path = arg.replace('\\', "/");
+    let lower = path.to_ascii_lowercase();
+    let stem = [".js", ".mjs", ".cjs", ".cmd", ".ps1", ".bat"]
+        .iter().find_map(|suffix| lower.strip_suffix(suffix)).unwrap_or(&lower);
+    agent_named(stem)
+}
+
 /// The AI coding agent among `pid` and the processes that started it: each
 /// one's name, executable and first two arguments are checked, and Claude
 /// Code's `CLAUDECODE` marker in the environment. A renamed agent isn't
@@ -40,7 +50,7 @@ pub fn agent(table: &impl ProcessTable, pid: u32) -> Option<String> {
     for _ in 0..MAX_DEPTH {
         let image = table.image(pid).map(|p| p.to_string_lossy().into_owned());
         let names = [table.short_name(pid), image].into_iter().flatten().chain(table.args(pid).into_iter().take(2));
-        if let Some(agent) = names.filter(|n| !n.is_empty()).find_map(|n| agent_named(&n)) {
+        if let Some(agent) = names.filter(|n| !n.is_empty()).find_map(|n| agent_argument(&n)) {
             return Some(agent);
         }
         pid = table.parent(pid)?;
@@ -51,7 +61,7 @@ pub fn agent(table: &impl ProcessTable, pid: u32) -> Option<String> {
 /// The dedicated interactive agent CLI process (`claude`, or `codex` alone or
 /// as `codex exec`) among `pid` and the processes that started it, if it's
 /// the `expected` agent: the scope a session grant is bound to. Each process
-/// must be older than the one it started, and its start time tells a reused
+/// must start no later than its child, and its start time tells a reused
 /// pid apart. Hosts that can run several chats in one process, and any other
 /// mode, can't establish a session.
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
@@ -75,6 +85,9 @@ pub fn agent_session(table: &impl ProcessTable, pid: u32, expected: &str) -> Opt
             let argv = table.args(pid);
             let dedicated = argv.len() == 1 || (name == "codex" && argv.get(1).is_some_and(|a| a == "exec"));
             return dedicated.then_some(AgentProcess { pid, created: birth, image });
+        }
+        if table.args(pid).iter().take(2).any(|arg| agent_argument(arg).is_some()) {
+            return None;
         }
         child_birth = birth;
         pid = table.parent(pid)?;
@@ -138,6 +151,20 @@ mod tests {
             (70, (10, "codex", vec!["codex", "app-server"], 150)),
             (71, (70, "node", vec!["node"], 160)),
         ]))
+    }
+
+    #[test]
+    fn hosted_agents_do_not_borrow_an_outer_session() {
+        let mut t = tree();
+        for script in [r"C:\Program Files\@openai\codex\bin\codex.js", "codex.cmd", "codex.ps1"] {
+            t.0.insert(40, (20, "node", vec!["node", script], 200));
+            assert_eq!(agent(&t, 40).as_deref(), Some("Codex"));
+            assert!(agent_session(&t, 40, "Claude Code").is_none());
+        }
+        t.0.insert(40, (20, "node", vec!["node", "test.js"], 200));
+        assert_eq!(agent_session(&t, 40, "Claude Code").unwrap().pid, 20);
+        t.0.remove(&20);
+        assert!(agent_session(&t, 40, "Claude Code").is_none());
     }
 
     #[test]

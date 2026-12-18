@@ -97,15 +97,49 @@ impl super::super::tree::ProcessTable for Snapshot {
     fn image(&self, _: u32) -> Option<PathBuf> {
         None
     }
-    fn args(&self, _: u32) -> Vec<String> {
-        Vec::new()
+    fn args(&self, pid: u32) -> Vec<String> {
+        let Some(process) = open_process(pid) else { return Vec::new() };
+        parameter_string(HANDLE(process.as_raw_handle()), 0x70)
+            .map(|line| split_command_line(&line)).unwrap_or_default()
     }
-    fn environ_has(&self, _: u32, _: &[u8]) -> bool {
-        false
+    fn environ_has(&self, pid: u32, entry: &[u8]) -> bool {
+        open_process(pid).is_some_and(|process| environment_marker(HANDLE(process.as_raw_handle()), entry))
     }
     fn started(&self, _: u32) -> Option<u64> {
         None
     }
+}
+
+fn open_process(pid: u32) -> Option<OwnedHandle> {
+    // SAFETY: transfer the fresh process handle to exactly one owner.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, false, pid) }.ok()?;
+    Some(unsafe { OwnedHandle::from_raw_handle(handle.0) })
+}
+
+#[cfg(target_pointer_width = "64")]
+fn environment_marker(process: HANDLE, entry: &[u8]) -> bool {
+    // x64 RTL_USER_PROCESS_PARAMETERS.Environment and EnvironmentSize.
+    // Only the exact marker result leaves this function.
+    let Some(info) = process_info(process) else { return false };
+    let Some(params) = read::<usize>(process, info.PebBaseAddress as usize + 0x20) else { return false };
+    let Some(address) = params.checked_add(0x80).and_then(|at| read::<usize>(process, at)) else { return false };
+    let Some(bytes) = params.checked_add(0x3f0).and_then(|at| read::<usize>(process, at)) else { return false };
+    if bytes == 0 || bytes > 256 * 1024 || bytes % 2 != 0 {
+        return false;
+    }
+    let mut block = zeroize::Zeroizing::new(vec![0u16; bytes / 2]);
+    read_into(process, address, &mut block[..]).is_some() && has_marker(&block, entry)
+}
+
+fn has_marker(block: &[u16], entry: &[u8]) -> bool {
+    block.split(|&unit| unit == 0).any(|field| {
+        field.len() == entry.len() && field.iter().zip(entry).all(|(&a, b)| a <= 127 && (a as u8).eq_ignore_ascii_case(b))
+    })
+}
+
+#[cfg(not(target_pointer_width = "64"))]
+fn environment_marker(_: HANDLE, _: &[u8]) -> bool {
+    false
 }
 
 pub fn agent(pid: u32) -> Option<String> {
@@ -249,11 +283,12 @@ fn codex_desktop_ancestry_reports_agent_without_unattended_origin() {
         "svchost.exe",
         "services.exe",
     ];
+    // Use synthetic IDs outside the aligned Windows process ID space.
     let snapshot = Snapshot(
         ancestry
             .iter()
             .enumerate()
-            .map(|(index, name)| (index as u32 + 1, (index as u32 + 2, (*name).to_owned())))
+            .map(|(index, name)| (index as u32 * 4 + 1, (index as u32 * 4 + 5, (*name).to_owned())))
             .collect(),
     );
     let argv = ["codex.exe".to_owned(), "app-server".to_owned()];
@@ -277,31 +312,40 @@ pub fn agent_session(mut pid: u32, expected: &str) -> Option<AgentProcess> {
     use ::windows::Win32::Foundation::FILETIME;
     use ::windows::Win32::System::Threading::GetProcessTimes;
 
+    let mut pinned = Vec::new();
     let mut child_birth = u64::MAX;
     for _ in 0..64 {
-        let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ;
-        let handle = unsafe { OpenProcess(access, false, pid) }.ok()?;
-        // Keep this process object alive throughout all queries on this link.
-        let _owned = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+        let owned = open_process(pid)?;
+        let handle = HANDLE(owned.as_raw_handle());
+        pinned.push(owned);
         let (mut birth, mut exit, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
         unsafe { GetProcessTimes(handle, &mut birth, &mut exit, &mut kernel, &mut user) }.ok()?;
         let birth = (u64::from(birth.dwHighDateTime) << 32) | u64::from(birth.dwLowDateTime);
-        if birth >= child_birth || exit.dwLowDateTime != 0 || exit.dwHighDateTime != 0 {
+        if birth > child_birth || exit.dwLowDateTime != 0 || exit.dwHighDateTime != 0 {
             return None;
         }
         let image = image_path(handle)?;
         let name = image.file_name()?.to_str()?;
+        let argv = split_command_line(&parameter_string(handle, 0x70)?);
+        if argv.is_empty() {
+            return None;
+        }
         if let Some(agent) = super::super::agent_named(name) {
             if agent != expected || !(name.eq_ignore_ascii_case("codex.exe") || name.eq_ignore_ascii_case("claude.exe")) {
                 return None;
             }
-            let argv = split_command_line(&parameter_string(handle, 0x70)?);
+            if !std::path::Path::new(&argv[0]).file_stem()?.to_str()?.eq_ignore_ascii_case(image.file_stem()?.to_str()?) {
+                return None;
+            }
             // A bare interactive CLI or a single Codex exec job. Other modes
             // (including app-server and Desktop helpers) stay request-only.
             if !is_dedicated_cli(name, &argv) || !console_image(&image)? {
                 return None;
             }
             return Some(AgentProcess { pid, created: birth, image });
+        }
+        if argv.iter().take(2).any(|arg| super::super::tree::agent_argument(arg).is_some()) {
+            return None;
         }
         let info = process_info(handle)?;
         child_birth = birth;
@@ -366,24 +410,57 @@ fn long_path(path: &str) -> PathBuf {
     PathBuf::from(String::from_utf16_lossy(&buf[..len]))
 }
 
-/// Windows quoting, enough for display: spaces split, double quotes group.
+/// Keep empty arguments and escaped quotes. Dropping either can make a
+/// non-interactive invocation look like a bare CLI.
 fn split_command_line(line: &str) -> Vec<String> {
-    let (mut args, mut arg, mut quoted) = (Vec::new(), String::new(), false);
-    for c in line.chars() {
-        match c {
-            '"' => quoted = !quoted,
-            ' ' | '\t' if !quoted => {
-                if !arg.is_empty() {
-                    args.push(std::mem::take(&mut arg));
-                }
-            }
-            c => arg.push(c),
+    use ::windows::core::HSTRING;
+    use ::windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use ::windows::Win32::UI::Shell::CommandLineToArgvW;
+    if line.is_empty() || line.contains('\0') {
+        return Vec::new();
+    }
+    let mut count = 0;
+    // SAFETY: Windows owns one allocation containing count terminated strings.
+    unsafe {
+        let argv = CommandLineToArgvW(&HSTRING::from(line), &mut count);
+        if argv.is_null() {
+            return Vec::new();
         }
+        let args = std::slice::from_raw_parts(argv, count as usize)
+            .iter().map(|arg| arg.to_string()).collect::<Result<Vec<_>, _>>();
+        let _ = LocalFree(Some(HLOCAL(argv.cast())));
+        args.unwrap_or_default()
     }
-    if !arg.is_empty() {
-        args.push(arg);
+}
+
+#[test]
+fn windows_agent_arguments_preserve_host_and_mode() {
+    let args = split_command_line(r#""C:\Program Files\node.exe" "C:\Agent Tools\@openai\codex\bin\codex.js" "" "a\"b""#);
+    assert_eq!(args.len(), 4);
+    assert_eq!(super::super::tree::agent_argument(&args[1]).as_deref(), Some("Codex"));
+    assert_eq!(&args[2..], ["", "a\"b"]);
+    assert!(!is_dedicated_cli("codex.exe", &split_command_line(r#"codex.exe """#)));
+    assert!(is_dedicated_cli("codex.exe", &split_command_line(r#""C:\Agent Tools\codex.exe""#)));
+    for (env, found) in [("X=1\0claudecode=1\0\0", true), ("XCLAUDECODE=1\0CLAUDECODE=10\0\0", false)] {
+        assert_eq!(has_marker(&env.encode_utf16().collect::<Vec<_>>(), b"CLAUDECODE=1"), found);
     }
-    args
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+#[test]
+fn windows_agent_marker_is_read_from_a_disposable_child() {
+    const CHILD: &str = "KEYHANDOFF_MARKER_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let process = open_process(std::process::id()).unwrap();
+        let handle = HANDLE(process.as_raw_handle());
+        assert!(environment_marker(handle, b"CLAUDECODE=1"));
+        assert!(!environment_marker(handle, b"CLAUDECODE=10"));
+        return;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "os::windows::keys::windows_agent_marker_is_read_from_a_disposable_child"])
+        .env(CHILD, "1").env("CLAUDECODE", "1").status().unwrap();
+    assert!(status.success());
 }
 
 fn process_info(process: HANDLE) -> Option<PROCESS_BASIC_INFORMATION> {
