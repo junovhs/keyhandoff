@@ -44,7 +44,10 @@ for (const [route, { html }] of pages) {
   }
 }
 const reference = pages.get("/docs/reference/").html;
-for (const flag of ["--env", "--review-background", "--profile"]) {
+for (const flag of ["--env", "--review-background", "--repeat", "--profile"]) {
   assert(read("../src-tauri/src/run.rs").includes('"' + flag + '"') && reference.includes(flag), "Runner reference drift " + flag);
 }
+const example = "keyhandoff run --repeat -- python script.py";
+const guide = pages.get("/docs/keyhandoff-run/").html.replace(/<[^>]*>/g, "");
+assert(read("../src-tauri/src/run.rs").includes(example) && guide.includes(example), "Repeat example differs from CLI usage");
 console.log("Verified desktop version " + version + ", CLI options and internal links on " + pages.size + " pages.");

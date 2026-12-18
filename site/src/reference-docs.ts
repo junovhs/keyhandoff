@@ -236,13 +236,14 @@ export const reference: DocReference = {
           id: "cli",
           title: "keyhandoff",
           badge: "cli",
-          signature: "keyhandoff run [--review-background] [--profile NAME] [--env FILE] -- COMMAND [ARGS...]",
+          signature: "keyhandoff run [--review-background | --repeat] [--profile NAME] [--env FILE] -- COMMAND [ARGS...]",
           question: "What are KeyHandoff's command-line options?",
           answer: "Use keyhandoff run to start a program with resolved pointers. The desktop app also accepts a profile and .handoff files. A running instance for that profile receives the files.",
           guide: "install",
           fields: [
             { title: "Options", fields: [
               { name: "run --review-background", type: "flag", description: "Review background access without launching the command or releasing keys. Keep the scheduled command unchanged." },
+              { name: "run --repeat", type: "flag", description: "Unreleased (unavailable in 0.4.4). In an interactive Windows Codex desktop terminal, run only `python script.py` with no flags or extra arguments. See [repeat runs](#keyhandoff-run)." },
               { name: "run --env FILE", type: "path", description: "Read the selected file in addition to inherited pointers. An explicitly named file must be readable. The implicit .env may be absent." },
               { name: "--automations", type: "desktop flag", description: "Open the Automations view for scheduled Windows tasks." },
               { name: "--profile NAME", type: "profile name", default: "default", description: "Use the matching identity and vault. For run, pass the name as the following argument." },
