@@ -244,6 +244,13 @@ mod tests {
         OsRng.fill_bytes(&mut n);
         let dir = std::env::temp_dir().join(format!("handoff-test-session-{}", u64::from_le_bytes(n)));
         os::private_dir(&dir).unwrap();
+        let session = open_session(&dir);
+        session.open(Box::new(|l, _| l.set_up(PASS).map(|(s, st, _)| (s, st))), 0).unwrap();
+        session.lock().unwrap();
+        (session, dir)
+    }
+
+    fn open_session(dir: &PathBuf) -> Arc<Session> {
         let outbox = dir.join("out");
         let start: Start = Box::new(move |store, settings| {
             let clipboard = Clipboard {
@@ -255,10 +262,7 @@ mod tests {
             };
             Handoff::open(store, settings, outbox.clone(), clipboard, Box::new(|| {}))
         });
-        let session = Arc::new(Session::new(dir.clone(), "t", start).unwrap());
-        session.open(Box::new(|l, _| l.set_up(PASS).map(|(s, st, _)| (s, st))), 0).unwrap();
-        session.lock().unwrap();
-        (session, dir)
+        Arc::new(Session::new(dir.clone(), "t", start).unwrap())
     }
 
     fn unlock(session: &Session, now: u64) {
@@ -305,6 +309,7 @@ mod tests {
         let (session, dir) = session();
         assert!(session.touch(1).is_err(), "locked after setup and lock");
         unlock(&session, 1_000);
+        session.current().unwrap().check_fresh_approval_history();
         let weak = Arc::downgrade(&session.current().unwrap());
 
         assert!(!session.lock_if_idle(30_000), "not idle yet");
@@ -317,6 +322,11 @@ mod tests {
         assert!(session.wait_open(Duration::from_millis(20)).is_none());
         unlock(&session, 120_000);
         assert!(session.touch(120_001).is_ok());
+        session.current().unwrap().check_fresh_approval_history();
+        drop(session);
+        let reopened = open_session(&dir);
+        unlock(&reopened, 130_000);
+        reopened.current().unwrap().check_fresh_approval_history();
         std::fs::remove_dir_all(dir).unwrap();
     }
 

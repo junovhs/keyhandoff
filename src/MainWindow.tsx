@@ -650,6 +650,19 @@ function AcceptSheet({ item, run }: { item: KeyView; run: Run }) {
   );
 }
 
+const approvalReasons: Record<NonNullable<ProgramView["miss"]>, string> = {
+  no_match: "No current approval covers this request.",
+  unverified_session: "", // Explained beside the one-use choice.
+  different_session: "An approval for these keys belongs to another session.",
+  different_folder: "An approval for these keys covers a different folder.",
+  different_command: "The approved command or script differs from this one.",
+  different_key: "The existing approval covers other keys.",
+  expired: "Temporary access expired.",
+  revoked: "Temporary access was revoked.",
+  background: "Interactive approval does not cover this background request.",
+  mixed: "The listed keys need approval for different reasons.",
+};
+
 /**
  * A program asks for kept keys, through a `handoff:` pointer or `keyhandoff run`.
  * The launch origin determines which approvals the sheet offers.
@@ -686,6 +699,7 @@ function ProgramSheet({ program, run }: { program: ProgramView & { review_backgr
         </div>
       </div>
       <p className="help">
+        {program.miss && approvalReasons[program.miss] && approvalReasons[program.miss] + " "}
         {review ? (
           "Nothing runs now. This command can use these keys in this folder whenever KeyHandoff is unlocked, including scheduled runs. It may receive the actual values. A changed script asks again."
         ) : agent && !program.session ? (

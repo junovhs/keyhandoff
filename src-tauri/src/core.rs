@@ -154,9 +154,27 @@ pub struct SessionGrantView {
     until: u64,
 }
 
+/// UI-only categories. Neither request arguments nor key values enter them.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalMiss {
+    NoMatch, UnverifiedSession, DifferentSession, DifferentFolder,
+    DifferentCommand, DifferentKey, Expired, Revoked, Background, Mixed,
+}
+
+/// Only the last few ended scopes, in memory until lock or restart. Never
+/// consulted by allowed(). Do not retain the command display or use history.
+struct EndedGrant {
+    scope: SessionScope,
+    command: Option<[u8; 32]>,
+    keys: Vec<[u8; 16]>,
+    reason: ApprovalMiss,
+}
+
 /// A program waiting for Allow.
 struct ProgramAsk {
     via_run: bool,
+    miss: Option<ApprovalMiss>,
     review_background: bool,
     id: u64,
     peer: Peer,
@@ -219,6 +237,7 @@ struct Core {
     approvals: Vec<Approval>,
     /// In-memory approvals for a verified agent process and working directory.
     grants: Vec<SessionGrant>,
+    ended: std::collections::VecDeque<EndedGrant>,
     /// Programs running with placeholders. Locking drops them, and their
     /// placeholders stop being swapped.
     runs: Vec<Run>,
@@ -293,6 +312,7 @@ pub struct SafeView {
 /// A program asking for kept keys, waiting for Allow.
 #[derive(Serialize, Debug, Clone, PartialEq)]
 pub struct ProgramView {
+    pub miss: Option<ApprovalMiss>,
     pub show_session_tip: bool,
     pub review_background: bool,
     pub id: u64,
@@ -503,6 +523,7 @@ impl Handoff {
             pairing: None,
             approvals,
             grants: Vec::new(),
+            ended: Default::default(),
             runs: Vec::new(),
             tripwire,
             program: None,
@@ -1506,7 +1527,7 @@ impl Handoff {
             let id = core.asks;
             core.program = Some(ProgramAsk {
                 id, peer: peer.clone(), keys: keys.clone(), session: None, unattended: None,
-                via_run: false, extends: false, review_background: true, reply,
+                via_run: false, miss: None, extends: false, review_background: true, reply,
             });
             (id, keys, answer)
         };
@@ -1572,7 +1593,10 @@ impl Handoff {
             // A background prompt never creates a lasting approval; it can only
             // extend ones a person's prompt made for this exact command.
             let extends = unattended.is_some() && peer.agent.is_none() && new.iter().all(|&k| core.approval(peer, binding, k).is_some());
-            core.program = Some(ProgramAsk { via_run: run_placeholders.is_some(), review_background: false, id, peer: peer.clone(), keys: new.clone(), session: session.clone(), unattended, extends, reply });
+            let mut reasons = new.iter().map(|&key| core.approval_miss(peer, session.as_ref(), binding, key, unattended.is_some()));
+            let first = reasons.next().expect("nonempty set of unapproved keys");
+            let miss = if reasons.any(|reason| reason != first) { ApprovalMiss::Mixed } else { first };
+            core.program = Some(ProgramAsk { miss: Some(miss), via_run: run_placeholders.is_some(), review_background: false, id, peer: peer.clone(), keys: new.clone(), session: session.clone(), unattended, extends, reply });
             (ids, new, id, answer)
         };
         (self.notify)();
@@ -1682,9 +1706,25 @@ impl Handoff {
         Ok(Secret::new(swap.secret.expose().to_vec()))
     }
 
+    #[cfg(test)]
+    pub(crate) fn check_fresh_approval_history(&self) {
+        let mut core = self.lock();
+        let scope = SessionScope {
+            process: os::AgentProcess { pid: 5, created: 3, image: "codex.exe".into() },
+            folder: "test".into(),
+        };
+        let peer = Peer {
+            pid: 11, program: "python.exe".into(), folder: Some(scope.folder.clone()),
+            agent: Some("Codex".into()), args: Vec::new(), command: None,
+        };
+        assert!(!core.allowed(&peer, Some(&scope), [0; 32], [1; 16], false));
+        assert_eq!(core.approval_miss(&peer, Some(&scope), [0; 32], [1; 16], false), ApprovalMiss::NoMatch);
+        core.ended.push_back(EndedGrant { scope, keys: vec![[1; 16]], command: None, reason: ApprovalMiss::Revoked });
+    }
+
     /// Remove this grant before another runner can use it.
     pub fn revoke_session(&self, id: u64) {
-        self.lock().grants.retain(|grant| grant.id != id);
+        self.lock().end_grants(Some(id));
         self.jobs().record("Agent session", "Temporary access revoked", &[]);
         (self.notify)();
     }
@@ -2090,6 +2130,66 @@ impl Core {
 
     /// Whether `key` is already allowed for this request. A background
     /// (`unattended`) request counts only approvals marked for background runs.
+    fn end_grants(&mut self, revoked: Option<u64>) {
+        let now = Instant::now();
+        let mut index = 0;
+        while index < self.grants.len() {
+            let grant = &self.grants[index];
+            let reason = if grant.expires <= now {
+                ApprovalMiss::Expired
+            } else if revoked == Some(grant.id) {
+                ApprovalMiss::Revoked
+            } else {
+                index += 1;
+                continue;
+            };
+            let SessionGrant { scope, keys, command, .. } = self.grants.remove(index);
+            self.ended.push_back(EndedGrant { scope, keys, command, reason });
+            if self.ended.len() > 32 {
+                self.ended.pop_front();
+            }
+        }
+    }
+
+    // Called only for keys that failed the independent authorization check.
+    fn approval_miss(&self, peer: &Peer, session: Option<&SessionScope>, binding: [u8; 32], key: [u8; 16], unattended: bool) -> ApprovalMiss {
+        use ApprovalMiss::*;
+        if unattended && (peer.agent.is_some() || self.approval(peer, binding, key).is_some()) {
+            return Background;
+        }
+        if peer.agent.is_some() {
+            let Some(scope) = session else { return UnverifiedSession };
+            if let Some(ended) = self.ended.iter().rev().find(|g| g.scope == *scope &&
+                g.keys.contains(&key) && g.command.is_none_or(|c| c == binding)) {
+                return ended.reason;
+            }
+            if self.grants.iter().any(|g| g.scope == *scope && g.keys.contains(&key) && g.command.is_some_and(|c| c != binding)) {
+                return DifferentCommand;
+            }
+            if self.grants.iter().any(|g| g.scope == *scope && !g.keys.contains(&key)) {
+                return DifferentKey;
+            }
+            if self.grants.iter().any(|g| g.scope.process == scope.process && g.scope.folder != scope.folder && g.keys.contains(&key)) {
+                return DifferentFolder;
+            }
+            if self.grants.iter().any(|g| g.scope.process != scope.process && g.keys.contains(&key)) {
+                return DifferentSession;
+            }
+        } else {
+            let same_program = || self.approvals.iter().filter(|a| a.program == peer.program);
+            if same_program().any(|a| a.folder == peer.folder && a.key == key && a.command != Some(binding)) {
+                return DifferentCommand;
+            }
+            if same_program().any(|a| a.folder == peer.folder && a.command == Some(binding) && a.key != key) {
+                return DifferentKey;
+            }
+            if same_program().any(|a| a.folder != peer.folder && a.key == key) {
+                return DifferentFolder;
+            }
+        }
+        NoMatch
+    }
+
     fn allowed(&self, peer: &Peer, session: Option<&SessionScope>, binding: [u8; 32], key: [u8; 16], unattended: bool) -> bool {
         if peer.agent.is_some() {
             // Session grants never cover a background request (give_scoped drops the scope).
@@ -2233,7 +2333,7 @@ impl Core {
             self.stop_pairing();
         }
         let t = now();
-        self.grants.retain(|grant| grant.expires > Instant::now());
+        self.end_grants(None);
         if self.vault.purge(t) > 0 {
             self.store.save_vault(&self.vault)?;
             if self.accepted.is_some_and(|id| !self.vault.items().iter().any(|i| i.id == id)) {
@@ -2336,6 +2436,7 @@ impl Core {
     fn program_view(&self, ask: &ProgramAsk) -> ProgramView {
         let labels = ask.keys.iter().filter_map(|id| self.vault.items().iter().find(|i| i.id == *id)).map(|i| i.label.clone());
         ProgramView {
+            miss: ask.miss,
             show_session_tip: ask.via_run && ask.peer.agent.is_some() && ask.session.is_none() && ask.unattended.is_none(),
             id: ask.id,
             review_background: ask.review_background,
@@ -3454,6 +3555,53 @@ mod tests {
             assert!(pending.join().unwrap().is_ok());
         }
         assert!(h.view().session_grants.is_empty());
+    }
+
+    #[test]
+    fn approval_misses_follow_the_runner_without_granting_access() {
+        use ApprovalMiss::*;
+        let me = app("Reasons");
+        let h = &me.handoff;
+        for label in ["First", "Second"] {
+            h.lock().vault.add(label, None, None, &Secret::new(KEY.to_vec()), Keep::Forever, now());
+        }
+        let mut agent = peer("python.exe", me.data.to_str().unwrap());
+        agent.agent = Some("Codex".into());
+        let scope = SessionScope {
+            process: os::AgentProcess { pid: 42, created: 10, image: "codex.exe".into() },
+            folder: me.data.clone(),
+        };
+        let request = |who: &Peer, session: Option<SessionScope>, names: &[&str], origin, expected, answer| {
+            let names = names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            let (service, who) = (h.clone(), who.clone());
+            let pending = std::thread::spawn(move || service.give_scoped(&who, &names, session, Some(false), origin));
+            let shown = asked(h);
+            assert_eq!(shown.miss, Some(expected));
+            h.answer_request(shown.id, answer).unwrap();
+            assert_eq!(pending.join().unwrap().is_ok(), answer != Answer::Deny);
+            shown
+        };
+        let first = &["First"][..];
+        let grant = request(&agent, Some(scope.clone()), first, None, NoMatch, Answer::ForNow);
+        assert!(h.give_scoped(&agent, &["First".into()], Some(scope.clone()), Some(false), None).is_ok());
+        let mut other = scope.clone();
+        other.process.created += 1;
+        request(&agent, Some(other), first, None, DifferentSession, Answer::Deny);
+        let mut sibling = scope.clone();
+        sibling.folder.push("sibling");
+        request(&agent, Some(sibling), first, None, DifferentFolder, Answer::Deny);
+        let mut changed = agent.clone();
+        changed.args.push("--changed".into());
+        request(&changed, Some(scope.clone()), first, None, DifferentCommand, Answer::Deny);
+        request(&agent, None, first, None, UnverifiedSession, Answer::Deny);
+        request(&agent, Some(scope.clone()), first, Some("timer"), Background, Answer::Deny);
+        let mixed = request(&agent, Some(scope.clone()), &["First", "Second"], None, DifferentKey, Answer::Deny);
+        assert_eq!(mixed.keys, ["Second"]);
+        h.revoke_session(grant.id);
+        request(&agent, Some(scope.clone()), first, None, Revoked, Answer::Session);
+        h.lock().grants[0].expires = Instant::now();
+        request(&agent, Some(scope.clone()), first, None, Expired, Answer::Deny);
+        request(&agent, Some(scope.clone()), &["First", "Second"], None, Mixed, Answer::Deny);
     }
 
     /// Wait for a program to be asking, then answer it.
