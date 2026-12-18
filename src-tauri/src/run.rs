@@ -106,8 +106,13 @@ fn launch(options: &Options) -> Result<i32, String> {
         return execute(None);
     }
     use std::io::IsTerminal;
+    // Claude Desktop launches a new command for each run. No control
+    // channel or input loop. The broker verifies the worker independently.
+    if crate::os::SUPPORTS_DESKTOP_REPEAT && crate::os::agent(std::process::id()).as_deref() == Some("Claude Code") {
+        return execute(Some(&fixed_command(options)?));
+    }
     if !crate::os::SUPPORTS_DESKTOP_REPEAT || !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
-        return Err("--repeat requires an interactive Windows Codex desktop terminal.".into());
+        return Err("--repeat requires a Windows Codex Desktop terminal or a verified Claude Desktop Code worker.".into());
     }
     let fixed = fixed_command(options)?;
     loop {

@@ -118,17 +118,41 @@ fn open_process(pid: u32) -> Option<OwnedHandle> {
 
 #[cfg(target_pointer_width = "64")]
 fn environment_marker(process: HANDLE, entry: &[u8]) -> bool {
+    environment(process).is_some_and(|block| has_marker(&block, entry))
+}
+
+#[cfg(target_pointer_width = "64")]
+fn environment(process: HANDLE) -> Option<zeroize::Zeroizing<Vec<u16>>> {
     // x64 RTL_USER_PROCESS_PARAMETERS.Environment and EnvironmentSize.
-    // Only the exact marker result leaves this function.
-    let Some(info) = process_info(process) else { return false };
-    let Some(params) = read::<usize>(process, info.PebBaseAddress as usize + 0x20) else { return false };
-    let Some(address) = params.checked_add(0x80).and_then(|at| read::<usize>(process, at)) else { return false };
-    let Some(bytes) = params.checked_add(0x3f0).and_then(|at| read::<usize>(process, at)) else { return false };
+    let info = process_info(process)?;
+    let params = read::<usize>(process, info.PebBaseAddress as usize + 0x20)?;
+    let address = read::<usize>(process, params.checked_add(0x80)?)?;
+    let bytes = read::<usize>(process, params.checked_add(0x3f0)?)?;
     if bytes == 0 || bytes > 256 * 1024 || bytes % 2 != 0 {
-        return false;
+        return None;
     }
     let mut block = zeroize::Zeroizing::new(vec![0u16; bytes / 2]);
-    read_into(process, address, &mut block[..]).is_some() && has_marker(&block, entry)
+    read_into(process, address, &mut block[..])?;
+    Some(block)
+}
+
+#[cfg(not(target_pointer_width = "64"))]
+fn environment(_: HANDLE) -> Option<zeroize::Zeroizing<Vec<u16>>> { None }
+
+fn claude_session(block: &[u16]) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let key = b"CLAUDE_CODE_SESSION_ID=";
+    let mut matches = block.split(|&c| c == 0).filter_map(|field| {
+        let (name, id) = field.split_at_checked(key.len())?;
+        has_marker(name, key).then_some(id)
+    });
+    let id = matches.next()?;
+    if matches.next().is_some() || id.len() != 36 || !id.iter().enumerate().all(|(i, &unit)| {
+        if matches!(i, 8 | 13 | 18 | 23) { unit == 45 } else { unit < 128 && (unit as u8).is_ascii_hexdigit() }
+    }) { return None; }
+    let mut hash = Sha256::new();
+    for &unit in id { hash.update(unit.to_le_bytes()); }
+    Some(hash.finalize().into())
 }
 
 fn has_marker(block: &[u16], entry: &[u8]) -> bool {
@@ -309,19 +333,20 @@ fn is_dedicated_cli(name: &str, argv: &[String]) -> bool {
 /// Identify a dedicated interactive CLI process. A desktop host or app-server
 /// can multiplex chats in one process and cannot establish this scope.
 pub fn agent_session(pid: u32, expected: &str) -> Option<AgentProcess> {
-    walk_session(pid, expected, false)
+    walk_session(pid, expected, false).map(|(process, _)| process)
 }
 
 impl Peer {
-    /// The desktop host is shared. Return the pinned pipe client's identity,
-    /// never the app-server or ChatGPT PID. Unknown launch chains fail closed.
-    pub(crate) fn desktop_runner(&self) -> Option<AgentProcess> {
-        if self.agent.as_deref() != Some("Codex") || self.unattended_origin().is_some()
+    /// Shared desktop and utility hosts are never the grant's process.
+    pub(crate) fn desktop_runner(&self) -> Option<crate::os::DesktopRunner> {
+        let agent = self.agent.as_deref()?;
+        if !matches!(agent, "Codex" | "Claude Code") || self.unattended_origin().is_some()
             || self.args.first()?.as_str() != "run" || !self.args.iter().skip(1).take_while(|s| *s != "--").any(|s| s == "--repeat") {
             return None;
         }
-        let runner = walk_session(self.pid, "Codex", true)?;
-        (runner.image == self.program).then_some(runner)
+        let (runner, hint) = walk_session(self.pid, agent, true)?;
+        if agent == "Codex" && runner.image != self.program { return None; }
+        Some((runner, hint))
     }
 }
 
@@ -346,7 +371,109 @@ fn dedicated_repeat_accepts_only_the_desktop_subcommand() {
     assert!(!host("codex.exe"));
 }
 
-fn walk_session(mut pid: u32, expected: &str, desktop: bool) -> Option<AgentProcess> {
+// Check the package identity on the pinned utility and desktop handles.
+// A process named Claude.exe or a path in a lookalike directory is insufficient.
+fn claude_package(process: HANDLE) -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetPackageFamilyName(process: HANDLE, size: *mut u32, name: *mut u16) -> i32;
+    }
+    let mut name = [0u16; 128];
+    let mut size = name.len() as u32;
+    // SAFETY: the live process is pinned and size includes the terminating NUL.
+    let status = unsafe { GetPackageFamilyName(process, &mut size, name.as_mut_ptr()) };
+    status == 0 && name.get(..size as usize).is_some_and(|n| n.iter().copied().eq("Claude_pzs8sxrjxfjjc\0".encode_utf16()))
+}
+
+fn claude_worker(argv: &[String]) -> bool {
+    let mode = |flag: &str| {
+        let mut flags = argv.iter().enumerate().filter(|(_, a)| *a == flag);
+        let Some((i, _)) = flags.next() else { return false };
+        flags.next().is_none() && argv.get(i + 1).is_some_and(|a| a == "stream-json")
+    };
+    mode("--input-format") && mode("--output-format") && !argv.iter().any(|a| matches!(a.as_str(),
+        "--fork-session" | "--background" | "--schedule" | "--scheduled" | "--" ))
+}
+
+#[test]
+fn claude_repeat_requires_a_worker_and_unambiguous_session() {
+    let flags = "claude.exe --input-format stream-json --output-format stream-json";
+    assert!(claude_worker(&split_command_line(flags)));
+    for suffix in [" --fork-session", " --background", " --input-format text", " --schedule"] {
+        assert!(!claude_worker(&split_command_line(&format!("{flags}{suffix}"))));
+    }
+    assert!(!claude_worker(&split_command_line("claude.exe")));
+    assert!(!claude_worker(&split_command_line("claude.exe --type=utility")));
+    let digest = |env: &str| claude_session(&env.encode_utf16().collect::<Vec<_>>());
+    let field = "CLAUDE_CODE_SESSION_ID=12345678-1234-1234-1234-123456789abc\0";
+    assert!(digest(field).is_some());
+    assert!(digest(&field.repeat(2)).is_none());
+    assert!(digest("CLAUDECODE=1\0").is_none());
+    assert!(digest("CLAUDE_CODE_SESSION_ID=oops\0").is_none());
+    assert_ne!(digest(field), digest(&field.replace("abc", "def")));
+}
+
+struct ClaudeLaunch {
+    process: AgentProcess,
+    argv: Vec<String>,
+    id: Option<[u8; 32]>,
+    console: bool,
+    packaged: bool,
+}
+
+// The app and NodeService are shared. Neither can be the grant's process.
+// An inherited ID can only narrow the verified worker, even after /clear.
+fn claude_runner(chain: &[ClaudeLaunch]) -> Option<crate::os::DesktopRunner> {
+    let [client, shell, worker, utility, app] = chain else { return None };
+    let shell_name = shell.process.image.file_name()?.to_str()?;
+    if client.argv.get(1)?.as_str() != "run" || !client.argv.iter().skip(2).take_while(|a| *a != "--").any(|a| a == "--repeat")
+        || !["bash.exe", "powershell.exe", "pwsh.exe"].iter().any(|n| shell_name.eq_ignore_ascii_case(n))
+        || client.id? != shell.id?
+        || !worker.process.image.file_name()?.eq_ignore_ascii_case("claude.exe")
+        || !worker.process.image.components().any(|c| c.as_os_str().eq_ignore_ascii_case("claude-code"))
+        || !worker.console || !claude_worker(&worker.argv)
+        || !utility.packaged || !app.packaged || utility.process.image != app.process.image
+        || !app.process.image.file_name()?.eq_ignore_ascii_case("claude.exe")
+        || !utility.argv.iter().any(|a| a == "--type=utility")
+        || !utility.argv.iter().any(|a| a == "--utility-sub-type=node.mojom.NodeService")
+        || app.argv.iter().any(|a| a.starts_with("--type")) {
+        return None;
+    }
+    Some((worker.process.clone(), client.id))
+}
+
+#[test]
+fn claude_repeat_pins_only_the_worker_in_a_complete_desktop_chain() {
+    let launch = |pid: u32, image: &str, args: &str| ClaudeLaunch {
+        process: AgentProcess { pid, created: 100 - u64::from(pid), image: image.into() },
+        argv: split_command_line(args), id: (pid <= 2).then_some([3; 32]),
+        console: pid == 3, packaged: pid >= 4,
+    };
+    let mut chain = [
+        launch(1, "bin/keyhandoff.exe", "keyhandoff.exe run --repeat -- python demo.py"),
+        launch(2, "bash.exe", "bash.exe -c fixture"),
+        launch(3, "claude-code/v/bin/claude.exe", "claude.exe --input-format stream-json --output-format stream-json"),
+        launch(4, "app/Claude.exe", "Claude.exe --type=utility --utility-sub-type=node.mojom.NodeService"),
+        launch(5, "app/Claude.exe", "Claude.exe"),
+    ];
+    assert_eq!(claude_runner(&chain).unwrap().0.pid, 3);
+    assert!(claude_runner(&chain[..4]).is_none());
+    chain[1].process.image = "pwsh.exe".into();
+    assert_eq!(claude_runner(&chain).unwrap().0.pid, 3);
+    chain[4].packaged = false;
+    assert!(claude_runner(&chain).is_none());
+    chain[4].packaged = true;
+    chain[1].id = Some([4; 32]);
+    assert!(claude_runner(&chain).is_none());
+    chain[1].id = chain[0].id;
+    let run = std::mem::replace(&mut chain[0].argv, split_command_line("python.exe demo.py"));
+    assert!(claude_runner(&chain).is_none());
+    chain[0].argv = run;
+    chain[1].process.image = "python.exe".into();
+    assert!(claude_runner(&chain).is_none());
+}
+
+fn walk_session(mut pid: u32, expected: &str, desktop: bool) -> Option<crate::os::DesktopRunner> {
     use ::windows::Win32::Foundation::FILETIME;
     use ::windows::Win32::System::Threading::GetProcessTimes;
 
@@ -354,6 +481,7 @@ fn walk_session(mut pid: u32, expected: &str, desktop: bool) -> Option<AgentProc
     let mut child_birth = u64::MAX;
     let mut runner = None;
     let mut session_id = 0;
+    let mut chain = Vec::new();
     for depth in 0..64 {
         let owned = open_process(pid)?;
         let handle = HANDLE(owned.as_raw_handle());
@@ -378,11 +506,20 @@ fn walk_session(mut pid: u32, expected: &str, desktop: bool) -> Option<AgentProc
                 return None;
             }
             session_id = session;
-            match depth {
-                0 => runner = Some(AgentProcess { pid, created: birth, image }),
-                1 if name.eq_ignore_ascii_case("pwsh.exe") || name.eq_ignore_ascii_case("powershell.exe") => (),
-                2 if name.eq_ignore_ascii_case("codex.exe") && desktop_host(&argv) => (),
-                3 if name.eq_ignore_ascii_case("ChatGPT.exe") => return runner,
+            let powershell = name.eq_ignore_ascii_case("pwsh.exe") || name.eq_ignore_ascii_case("powershell.exe");
+            match (expected, depth) {
+                ("Codex", 0) => runner = Some(AgentProcess { pid, created: birth, image }),
+                ("Codex", 1) if powershell => (),
+                ("Codex", 2) if name.eq_ignore_ascii_case("codex.exe") && desktop_host(&argv) => (),
+                ("Codex", 3) if name.eq_ignore_ascii_case("ChatGPT.exe") => return Some((runner?, None)),
+                ("Claude Code", 0..=4) => {
+                    let process = AgentProcess { pid, created: birth, image };
+                    let id = if depth <= 1 { Some(claude_session(&environment(handle)?)?) } else { None };
+                    let console = depth == 2 && console_image(&process.image)?;
+                    let packaged = depth >= 3 && claude_package(handle);
+                    chain.push(ClaudeLaunch { process, argv, id, console, packaged });
+                    if depth == 4 { return claude_runner(&chain); }
+                }
                 _ => return None,
             }
             child_birth = birth;
@@ -401,7 +538,7 @@ fn walk_session(mut pid: u32, expected: &str, desktop: bool) -> Option<AgentProc
             if !is_dedicated_cli(name, &argv) || !console_image(&image)? {
                 return None;
             }
-            return Some(AgentProcess { pid, created: birth, image });
+            return Some((AgentProcess { pid, created: birth, image }, None));
         }
         if argv.iter().take(2).any(|arg| super::super::tree::agent_argument(arg).is_some()) {
             return None;
@@ -574,7 +711,7 @@ fn dedicated_repeat_console() {
     assert!(std::io::stdin().is_terminal() && std::io::stderr().is_terminal());
     let pid = std::process::id();
     let who = walk_session(pid, "Codex", true).expect("desktop chain");
-    assert_eq!(who.pid, pid);
+    assert_eq!(who.0.pid, pid);
     assert_eq!(agent(pid).as_deref(), Some("Codex"));
     assert!(crate::run::rerun(0).unwrap());
 }

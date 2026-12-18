@@ -1513,10 +1513,15 @@ impl Handoff {
         self.give_scoped(peer, names, session, Some(placeholders), unattended)
     }
 
-    pub(crate) fn give_repeat(&self, peer: &Peer, names: &[String], placeholders: bool, runner: os::AgentProcess, mapping: &Mapping) -> Result<(Vec<Secret>, Option<String>), String> {
+    pub(crate) fn give_repeat(&self, peer: &Peer, names: &[String], placeholders: bool, (runner, session): os::DesktopRunner, mapping: &Mapping) -> Result<(Vec<Secret>, Option<String>), String> {
         use sha2::{Digest, Sha256};
         let denied = "Cannot verify this Python rerun. Start a new foreground runner.";
-        if peer.agent.as_deref() != Some("Codex") || peer.pid != runner.pid || self.unattended_origin(peer).is_some() {
+        let verified = match (peer.agent.as_deref(), session) {
+            (Some("Codex"), None) => peer.pid == runner.pid,
+            (Some("Claude Code"), Some(_)) => peer.pid != runner.pid && runner.pid != 0,
+            _ => false,
+        };
+        if !verified || self.unattended_origin(peer).is_some() {
             return Err(denied.into());
         }
         let folder = peer.folder.as_ref().and_then(|p| p.canonicalize().ok()).ok_or(denied)?;
@@ -1531,7 +1536,7 @@ impl Handoff {
         // Only the script contents and its dependencies may change. No
         // raw arguments or variable mappings are retained in the grant.
         let image = os::file_hash(&program).ok_or(denied)?;
-        let descriptor = serde_json::to_vec(&(program, image, script, names, mapping, placeholders)).map_err(|_| denied)?;
+        let descriptor = serde_json::to_vec(&(program, image, script, names, mapping, placeholders, session)).map_err(|_| denied)?;
         let scope = SessionScope { process: runner, folder, repeat: Some(Sha256::digest(descriptor).into()) };
         self.give_scoped(peer, names, Some(scope), Some(placeholders), None)
     }
@@ -2515,7 +2520,7 @@ impl Core {
             } else { ask.peer.command.clone() },
             folder: ask.peer.folder.as_deref().map(home_relative),
             keys: labels.collect(),
-            agent: if ask.session.as_ref().is_some_and(|s| s.repeat.is_some()) { Some("Codex repeat runner".into()) } else { ask.peer.agent.clone() },
+            agent: if ask.session.as_ref().is_some_and(|s| s.repeat.is_some()) { ask.peer.agent.as_ref().map(|a| format!("{a} repeat runner")) } else { ask.peer.agent.clone() },
         }
     }
 
@@ -3657,7 +3662,16 @@ mod tests {
 
     #[test]
     fn dedicated_repeat_survives_edits_only_within_one_runner() {
-        let me = app("Repeat");
+        repeat_scope("Codex", None);
+    }
+
+    #[test]
+    fn claude_repeat_survives_edits_only_within_one_worker_and_session() {
+        repeat_scope("Claude Code", Some([7; 32]));
+    }
+
+    fn repeat_scope(agent: &'static str, session: Option<[u8; 32]>) {
+        let me = app(agent);
         let h = &me.handoff;
         h.lock().vault.add("Demo", None, None, &Secret::new(KEY.to_vec()), Keep::Forever, now());
         let folder = me.data.canonicalize().unwrap();
@@ -3667,15 +3681,24 @@ mod tests {
         std::fs::write(&script, b"pass").unwrap();
         let mut p = peer(exe.to_str().unwrap(), folder.to_str().unwrap());
         p.args = vec![script.to_str().unwrap().into()];
-        p.agent = Some("Codex".into());
-        let runner = os::AgentProcess { pid: p.pid, created: 10, image: "keyhandoff.exe".into() };
+        p.agent = Some(agent.into());
+        let runner = os::AgentProcess {
+            pid: if session.is_some() { 9000 } else { p.pid }, created: 10,
+            image: if session.is_some() { "claude.exe" } else { "keyhandoff.exe" }.into(),
+        };
         let mapping = Mapping::from([("TEST_KEY".into(), "Demo".into())]);
-        let request = |p: &Peer, process: &os::AgentProcess, mapping: &Mapping, answer: Option<Answer>| {
-            let (service, p, process, mapping) = (h.clone(), p.clone(), process.clone(), mapping.clone());
-            let pending = std::thread::spawn(move || service.give_repeat(&p, &["Demo".into()], false, process, &mapping));
+        let client = std::cell::Cell::new(10000u32);
+        let check = |p: &Peer, process: &os::AgentProcess, mapping: &Mapping, answer: Option<Answer>, session: Option<[u8; 32]>| {
+            let (service, mut p, process, mapping) = (h.clone(), p.clone(), process.clone(), mapping.clone());
+            // A fresh pipe client per invocation, sharing only the worker.
+            if session.is_some() {
+                p.pid = client.get();
+                client.set(p.pid + 1);
+            }
+            let pending = std::thread::spawn(move || service.give_repeat(&p, &["Demo".into()], false, (process, session), &mapping));
             if let Some(answer) = answer {
                 let shown = asked(h);
-                assert_eq!(shown.agent.as_deref(), Some("Codex repeat runner"));
+                assert_eq!(shown.agent, Some(format!("{agent} repeat runner")));
                 h.answer_request(shown.id, answer).unwrap();
             } else {
                 for _ in 0..400 {
@@ -3687,12 +3710,25 @@ mod tests {
             }
             assert_eq!(pending.join().unwrap().is_ok(), answer != Some(Answer::Deny));
         };
+        let request = |p: &Peer, process: &os::AgentProcess, m: &Mapping, answer| check(p, process, m, answer, session);
         request(&p, &runner, &mapping, Some(Answer::Once));
         assert!(h.view().session_grants.is_empty());
         request(&p, &runner, &mapping, Some(Answer::ForNow));
         for edit in 0..100 {
             std::fs::write(&script, format!("print({edit})")).unwrap();
             request(&p, &runner, &mapping, None);
+        }
+        if session.is_some() {
+            check(&p, &runner, &mapping, Some(Answer::Deny), Some([8; 32]));
+            let loader = ask_from(h, &p, "Demo", None);
+            let shown = asked(h);
+            assert!(shown.session.is_none());
+            h.answer_request(shown.id, Answer::Deny).unwrap();
+            assert!(loader.join().unwrap().is_err());
+            let mut resumed = runner.clone();
+            resumed.pid += 1;
+            request(&p, &resumed, &mapping, Some(Answer::Deny));
+            assert!(h.give_repeat(&p, &["Demo".into()], false, (runner.clone(), None), &mapping).is_err());
         }
         let mut other = p.clone();
         other.folder = Some(folder.parent().unwrap().to_owned());

@@ -16,12 +16,16 @@ use zeroize::Zeroizing;
 /// Only Windows verifies a scheduled task while the vault is locked.
 pub(crate) const SUPPORTS_LOCKED_JOBS: bool = cfg!(windows);
 
+/// Verified pipe client for Codex, or the Claude worker plus a hash of
+/// the requesting shell session. A session hint alone never grants access.
+pub(crate) type DesktopRunner = (AgentProcess, Option<[u8; 32]>);
+
 /// Only Windows can verify the interactive desktop runner and pin its image.
 pub(crate) const SUPPORTS_DESKTOP_REPEAT: bool = cfg!(windows);
 
 #[cfg(not(windows))]
 impl Peer {
-    pub(crate) fn desktop_runner(&self) -> Option<AgentProcess> {
+    pub(crate) fn desktop_runner(&self) -> Option<DesktopRunner> {
         None
     }
 }

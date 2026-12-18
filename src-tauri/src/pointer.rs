@@ -341,7 +341,7 @@ fn answer(
     let released = if let Some(mapping) = repeat {
         match asking.desktop_runner() {
             Some(runner) => handoff.give_repeat(peer, &names, is_run, runner, &mapping),
-            None => Err("Cannot verify a foreground Codex Desktop runner. Use run without --repeat for one request.".into()),
+            None => Err("Cannot verify a foreground Codex Desktop runner or Claude Desktop Code worker with a session ID. Use run without --repeat for one request.".into()),
         }
     } else if from_runner {
         handoff.give_run(peer, &names, is_run)

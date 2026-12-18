@@ -672,7 +672,8 @@ function ProgramSheet({ program, run }: { program: ProgramView & { review_backgr
   useEffect(() => void enter(sheet.current, "rise", 360), [program.path, program.folder, program.command]);
   const one = program.keys.length === 1;
   const agent = program.agent;
-  const repeat = agent === "Codex repeat runner";
+  const claudeRepeat = agent === "Claude Code repeat runner";
+  const repeat = claudeRepeat || agent === "Codex repeat runner";
   const review = program.review_background;
   const [background, setBackground] = useState(false);
   useEffect(() => setBackground(false), [program.id]);
@@ -705,7 +706,7 @@ function ProgramSheet({ program, run }: { program: ProgramView & { review_backgr
         {review ? (
           "Nothing runs now. This command can use these keys in this folder whenever KeyHandoff is unlocked, including scheduled runs. It may receive the actual values. A changed script asks again."
         ) : repeat ? (
-          <>{program.session}. This runner can rerun only the Python command above for up to 30 minutes. It receives real key values. Edits to the script or its dependencies by anyone can use or expose those keys. Anyone controlling this terminal can request another run. Choose Review access to revoke.</>
+          <>{program.session}. {claudeRepeat ? "This Claude worker can rerun only" : "This runner can rerun only"} the Python command above for up to 30 minutes. It receives real key values. Edits to the script or its dependencies by anyone can use or expose those keys. {claudeRepeat ? "Any chat or tool using this same Claude worker and session ID can rerun it. KeyHandoff cannot verify chat boundaries." : "Anyone controlling this terminal can request another run."} Choose Review access to revoke.</>
         ) : agent && !program.session ? (
           <>
             {program.unattended && `Started by ${program.unattended}. `}
