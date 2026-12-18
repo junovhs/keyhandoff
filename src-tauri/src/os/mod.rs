@@ -16,6 +16,28 @@ use zeroize::Zeroizing;
 /// Only Windows verifies a scheduled task while the vault is locked.
 pub(crate) const SUPPORTS_LOCKED_JOBS: bool = cfg!(windows);
 
+/// Only Windows can verify the interactive desktop runner and pin its image.
+pub(crate) const SUPPORTS_DESKTOP_REPEAT: bool = cfg!(windows);
+
+#[cfg(not(windows))]
+impl Peer {
+    pub(crate) fn desktop_runner(&self) -> Option<AgentProcess> {
+        None
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn pin_executable(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // Share read access only, denying writes and replacement through CreateProcess.
+    std::fs::OpenOptions::new().read(true).share_mode(1).open(path)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn pin_executable(_: &std::path::Path) -> std::io::Result<std::fs::File> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 pub(crate) fn environment_name(name: &str) -> String {
     if cfg!(windows) { name.to_ascii_uppercase() } else { name.to_owned() }
 }

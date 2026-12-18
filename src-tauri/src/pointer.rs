@@ -339,11 +339,7 @@ fn answer(
     // Accept a bare name or the whole pointer.
     let names: Vec<String> = names.iter().map(|n| n.strip_prefix(PREFIX).unwrap_or(n).trim().to_string()).collect();
     let released = if let Some(mapping) = repeat {
-        #[cfg(windows)]
-        let runner = asking.desktop_runner();
-        #[cfg(not(windows))]
-        let runner: Option<crate::os::AgentProcess> = None;
-        match runner {
+        match asking.desktop_runner() {
             Some(runner) => handoff.give_repeat(peer, &names, is_run, runner, &mapping),
             None => Err("Cannot verify a foreground Codex Desktop runner. Use run without --repeat for one request.".into()),
         }

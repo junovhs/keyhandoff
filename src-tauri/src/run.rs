@@ -106,7 +106,7 @@ fn launch(options: &Options) -> Result<i32, String> {
         return execute(None);
     }
     use std::io::IsTerminal;
-    if !cfg!(windows) || !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+    if !crate::os::SUPPORTS_DESKTOP_REPEAT || !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
         return Err("--repeat requires an interactive Windows Codex desktop terminal.".into());
     }
     let fixed = fixed_command(options)?;
@@ -168,11 +168,8 @@ fn run(options: &Options, out: Out, err: Out, quiet_signals: bool) -> Result<i32
 fn execute_once(options: &Options, mut out: Out, err: Out, quiet_signals: bool, fixed: Option<&FixedCommand>) -> Result<i32, String> {
     // Keep the verified executable from being overwritten or replaced
     // while consent is pending and through CreateProcess.
-    #[cfg(windows)]
-    let _image = fixed.map(|original| {
-        use std::os::windows::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new().read(true).share_mode(1).open(&original.program)
-    }).transpose().map_err(|_| "Cannot pin this Python executable.")?;
+    let _image = fixed.map(|original| crate::os::pin_executable(&original.program))
+        .transpose().map_err(|_| "Cannot pin this Python executable.")?;
     let check = || {
         if let Some(original) = fixed {
             if fixed_command(options)? != *original {
