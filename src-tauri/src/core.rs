@@ -1672,6 +1672,12 @@ impl Handoff {
             if core.program.as_ref().is_some_and(|a| a.id == id) {
                 core.program = None;
             }
+            if matches!(answer, Answer::Always | Answer::AlwaysBackground) {
+                core.tick()?;
+                if peer.binding() != binding || names.iter().zip(&ids).any(|(n, k)| core.vault.find(n) != Some(*k)) {
+                    return Err("The command or keys changed. Run it again.".into())
+                }
+            }
             // A grant for another key in this request may have been revoked or
             // expired while the newly requested keys were on screen.
             if ids.iter().any(|k| !new.contains(k) && !core.allowed(peer, session.as_ref(), binding, *k, unattended.is_some())) {
@@ -1799,10 +1805,30 @@ impl Handoff {
 
     pub fn answer(&self, answer: Answer) -> Result<(), String> {
         let id = self.lock().program.as_ref().ok_or("No program is waiting.")?.id;
+        self.review_answer(id, answer, || Err("Confirmation required.".into()))
+    }
+
+    #[cfg(test)]
+    fn simulate_confirmation(&self, answer: Answer) -> Result<(), String> {
+        let id = self.lock().program.as_ref().ok_or("No program is waiting.")?.id;
+        self.review_answer(id, answer, || Ok(()))
+    }
+
+    pub(crate) fn review_answer(&self, id: u64, answer: Answer, confirm: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        if matches!(answer, Answer::Always | Answer::AlwaysBackground) {
+            // The immutable request owns the command, folder and key IDs. Never
+            // hold the vault lock during an OS prompt. answer_request checks ID again.
+            {
+                let core = self.lock();
+                let ask = core.program.as_ref().filter(|a| a.id == id).ok_or("This request has ended.")?;
+                if ask.peer.agent.is_some() { return Err("Agent access must be temporary.".into()) }
+            }
+            confirm()?;
+        }
         self.answer_request(id, answer)
     }
 
-    pub fn answer_request(&self, id: u64, answer: Answer) -> Result<(), String> {
+    fn answer_request(&self, id: u64, answer: Answer) -> Result<(), String> {
         let mut core = self.lock();
         let ask = core.program.as_ref().filter(|ask| ask.id == id).ok_or("This request has ended.")?;
         if ask.review_background && !matches!(answer, Answer::Deny | Answer::AlwaysBackground) {
@@ -3424,6 +3450,34 @@ mod tests {
     /// background prompt can extend that approval. After that the same
     /// command runs in the background with no prompt.
     #[test]
+    fn lasting_access_requires_confirmation_for_the_same_request() {
+        let me = app("Juno");
+        let h = me.handoff.clone();
+        h.lock().vault.add("Dialpad", None, None, &Secret::new(KEY.to_vec()), Keep::Forever, now());
+        let script = peer("/usr/bin/python3", "/home/juno/report");
+        let first = ask_from(&h, &script, "Dialpad", None);
+        let id = asked(&h).id;
+        for choice in [Answer::Always, Answer::AlwaysBackground] {
+            assert!(h.answer(choice).is_err());
+            assert!(h.review_answer(id, choice, || Err("Canceled".into())).is_err());
+            assert!(h.lock().approvals.is_empty());
+        }
+        assert!(h.review_answer(id, Answer::Always, || {
+            h.review_answer(id, Answer::Deny, || panic!())
+        }).is_err());
+        assert!(first.join().unwrap().is_err());
+        let second = ask_from(&h, &script, "Dialpad", None);
+        let next = asked(&h).id;
+        assert!(h.review_answer(id, Answer::AlwaysBackground, || panic!()).is_err());
+        h.review_answer(next, Answer::Always, || Ok(())).unwrap();
+        assert!(second.join().unwrap().is_ok());
+        let core = h.lock();
+        assert_eq!(core.approvals.len(), 1);
+        assert!(!core.approvals[0].background);
+        assert_eq!(core.approvals[0].command, Some(script.binding()));
+    }
+
+    #[test]
     fn unattended_launch_cannot_reuse_or_create_a_lasting_grant() {
         let me = app("Juno");
         let h = me.handoff.clone();
@@ -3528,6 +3582,7 @@ mod tests {
         // At its own prompt, Always and Always-in-the-background save nothing.
         for answer in [Answer::Always, Answer::AlwaysBackground] {
             let pending = ask_from(&h, &agent, "Plaid", None);
+            assert!(h.review_answer(asked(&h).id, answer, || panic!()).is_err());
             answer_when_asked(&h, answer);
             assert!(pending.join().unwrap().is_ok());
             assert!(h.lock().approvals.is_empty(), "an agent's {answer:?} was saved");
@@ -3846,7 +3901,9 @@ mod tests {
     fn answer_when_asked(h: &Handoff, answer: Answer) -> ProgramView {
         for _ in 0..500 {
             if let Some(program) = h.view().program {
-                h.answer(answer).unwrap();
+                // Simulate the reply even for forged choices to exercise the
+                // independent restrictions at the point of release.
+                h.answer_request(program.id, answer).unwrap();
                 return program;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -4331,7 +4388,12 @@ mod tests {
         let jobs = h.jobs();
         let fetch = || jobs.locked_values(&p.peer, &p.names, &p.mapping, vec![task()]);
         assert!(h.manage_job(task(), &p.fingerprint, "arm").is_err());
+        for reviewed in [None, Some(&[][..])] {
+            assert!(h.apply_job(task(), &p.fingerprint, "approve", reviewed).is_err());
+            assert!(h.lock().approvals.is_empty());
+        }
         h.manage_job(task(), &p.fingerprint, "approve").unwrap();
+        assert!(h.apply_job(task(), &p.fingerprint, "arm", None).is_err());
         assert!(fetch().is_err());
         h.manage_job(task(), &p.fingerprint, "arm").unwrap();
         assert_eq!(fetch().unwrap().1[0].expose(), SYNTHETIC);
@@ -5298,7 +5360,7 @@ else:
             std::thread::spawn(move || {
                 while on.load(Ordering::SeqCst) {
                     if h.view().program.is_some() {
-                        let _ = h.answer(Answer::Always);
+                        let _ = h.simulate_confirmation(Answer::Always);
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -5535,7 +5597,7 @@ else:
                 std::thread::spawn(move || {
                     while on.load(Ordering::SeqCst) {
                         if h.view().program.is_some() {
-                            let _ = h.answer(Answer::Always);
+                            let _ = h.simulate_confirmation(Answer::Always);
                         }
                         std::thread::sleep(Duration::from_millis(5));
                     }
@@ -5789,7 +5851,7 @@ s.on('error', () => console.log('refused'));
                 while on.load(Ordering::SeqCst) {
                     // Not view(): building the whole window under the lock would slow the swaps measured.
                     if h.lock().program.is_some() {
-                        let _ = h.answer(Answer::Always);
+                        let _ = h.simulate_confirmation(Answer::Always);
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -6341,13 +6403,29 @@ impl Handoff {
         }).collect()
     }
 
-    pub(crate) fn manage_job(&self, task: Scheduled, fingerprint: &str, action: &str) -> Result<(), String> {
+    pub(crate) fn review_job_keys(&self, task: &Scheduled, fingerprint: &str) -> Result<Vec<[u8; 16]>, String> {
+        let p = task.plan()?;
+        if p.fingerprint != fingerprint { return Err("The job changed. Refresh and review it again.".into()) }
+        let core = self.lock();
+        p.names.iter().map(|n| core.vault.find(n).ok_or_else(|| "A key is missing.".into())).collect()
+    }
+
+    #[cfg(test)]
+    fn manage_job(&self, task: Scheduled, fingerprint: &str, action: &str) -> Result<(), String> {
+        let ids = self.review_job_keys(&task, fingerprint)?;
+        self.apply_job(task, fingerprint, action, Some(&ids))
+    }
+
+    pub(crate) fn apply_job(&self, task: Scheduled, fingerprint: &str, action: &str, reviewed: Option<&[[u8; 16]]>) -> Result<(), String> {
         let p = task.plan()?;
         if p.fingerprint != fingerprint { return Err("The job changed. Refresh and review it again.".into()) }
         let mut core = self.lock();
         core.tick()?;
         if p.peer.binding() != p.binding { return Err("The script changed. Please refresh.".into()) }
         let ids = p.names.iter().map(|n| core.vault.find(n).ok_or("A key is missing.")).collect::<Result<Vec<_>, _>>()?;
+        if (action == "approve" || action == "arm" || action.starts_with("arm-direct/")) && reviewed != Some(ids.as_slice()) {
+            return Err("Review the current keys and confirm access again.".into())
+        }
         let mut event_keys = p.names.clone();
         let label = match action {
             "approve" => {

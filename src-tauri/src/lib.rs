@@ -297,6 +297,69 @@ async fn opening(app: AppHandle, how: session::How<'static>) -> Result<(), Strin
     result.map_err(|e| e.to_string())?
 }
 
+// Only a known absence of Hello permits a passphrase. Errors, busy devices
+// and rejected requests are terminal for this attempt.
+#[cfg(windows)]
+fn hello(window: Option<&WebviewWindow>, message: &str) -> Result<bool, String> {
+    use windows::{core::{factory, HSTRING}, Security::Credentials::UI::{
+        UserConsentVerifier, UserConsentVerifierAvailability as Availability, UserConsentVerificationResult as Verification,
+    }, Win32::System::WinRT::{IUserConsentVerifierInterop, RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED}};
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) { unsafe { RoUninitialize() } }
+    }
+    let failed = |_| "Windows Hello could not complete verification. Try again.".to_string();
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(failed)?;
+    let _apartment = Apartment;
+    match UserConsentVerifier::CheckAvailabilityAsync().and_then(|op| op.join()).map_err(failed)? {
+        Availability::Available => (),
+        Availability::DeviceNotPresent | Availability::NotConfiguredForUser | Availability::DisabledByPolicy => return Ok(false),
+        _ => return Err("Windows Hello is busy. Try again.".into()),
+    }
+    let Some(window) = window else { return Ok(true) };
+    let hwnd = window.hwnd().map_err(|_| "Open the main KeyHandoff window.")?;
+    let verifier = factory::<UserConsentVerifier, IUserConsentVerifierInterop>().map_err(failed)?;
+    let request: windows_future::IAsyncOperation<Verification> = unsafe {
+        verifier.RequestVerificationForWindowAsync(hwnd, &HSTRING::from(message))
+    }.map_err(failed)?;
+    match request.join().map_err(failed)? {
+        Verification::Verified => Ok(true),
+        Verification::Canceled => Err("Confirmation canceled. No access was saved.".into()),
+        _ => Err("Windows Hello did not verify you. No access was saved.".into()),
+    }
+}
+
+#[cfg(not(windows))]
+fn hello(_: Option<&WebviewWindow>, _: &str) -> Result<bool, String> { Ok(false) }
+
+#[tauri::command]
+async fn hello_available() -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(|| hello(None, "")).await.map_err(|e| e.to_string())?
+}
+
+fn confirm_access(window: &WebviewWindow, profile: &str, password: &str, message: &str) -> Result<(), String> {
+    verify_access(hello(Some(window), message), password, |password| {
+        let slots = slots::Slots::load(&store::profile_dir(profile))?;
+        slots.unlock(password).map(|_| ()).map_err(|_| "Check your vault passphrase and try again.".into())
+    })
+}
+
+fn verify_access(verification: Result<bool, String>, password: &str,
+    check: impl FnOnce(&str) -> Result<(), String>) -> Result<(), String> {
+    if verification? { return Ok(()) }
+    if password.is_empty() { return Err("A configured vault passphrase is required. Reopen the review and try again.".into()) }
+    check(password)
+}
+
+#[test]
+fn only_unavailable_hello_permits_passphrase_confirmation() {
+    assert!(verify_access(Err("Canceled".into()), "valid", |_| panic!()).is_err());
+    assert!(verify_access(Ok(true), "", |_| panic!()).is_ok());
+    assert!(verify_access(Ok(false), "", |_| panic!()).is_err());
+    assert!(verify_access(Ok(false), "wrong", |_| Err("Invalid".into())).is_err());
+    assert!(verify_access(Ok(false), "valid", |p| { assert_eq!(p, "valid"); Ok(()) }).is_ok());
+}
+
 struct JobProfile(String);
 
 #[tauri::command]
@@ -317,21 +380,24 @@ async fn automations(window: WebviewWindow, app: AppHandle, action: String, task
             let rows = h.job_views(tasks.unwrap_or_default());
             return Ok(serde_json::json!({"rows":rows,"warning":warning,"active":jobs.active(),"saved":h.saved_jobs()}))
         }
-        let row = tasks?.into_iter().find(|t| t.task == task).ok_or("Task no longer found. Refresh the list.")?;
+        let mut row = tasks?.into_iter().find(|t| t.task == task).ok_or("Task no longer found. Refresh the list.")?;
         let arming = action == "arm" || action.starts_with("arm-direct/");
-        if action == "approve" || arming {
+        let reviewed = if action == "approve" || arming {
             if arming && session.remembered() {
                 return Err("Turn off Remember in Security before allowing a locked run.".into())
             }
-            let dir = store::profile_dir(&profile);
-            let slots = slots::Slots::load(&dir)?;
-            if slots.unlock(&password).is_err() {
-                jobs.record("Automations", "Passphrase check failed", &[]);
-                return Err("Check your vault passphrase and try again.".into())
+            let keys = h.review_job_keys(&row, &fingerprint)?;
+            let message = if arming { "Allow this job to use the reviewed keys while locked" }
+                else { "Approve background access for this job" };
+            if let Err(error) = confirm_access(&window, &profile, &password, message) {
+                jobs.record("Automations", "Confirmation failed", &[]);
+                return Err(error)
             }
-        }
+            row = core::scheduled(None)?.into_iter().find(|t| t.task == task).ok_or("Task no longer found. Refresh the list.")?;
+            Some(keys)
+        } else { None };
         if !session.current().is_some_and(|current| Arc::ptr_eq(&current, &h)) { return Err("Vault locked. Review again.".into()) }
-        h.manage_job(row, &fingerprint, &action)?;
+        h.apply_job(row, &fingerprint, &action, reviewed.as_deref())?;
         Ok(serde_json::Value::Null)
     }).await.map_err(|_| "Could not finish the automation review.".to_string())?
 }
@@ -595,8 +661,26 @@ fn set_name(app: AppHandle, h: H, name: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn answer(app: AppHandle, h: H, id: u64, answer: Answer) -> Result<(), String> {
-    done(&app, h.answer_request(id, answer))
+async fn answer(window: WebviewWindow, app: AppHandle, h: H, id: u64, answer: Answer, passphrase: Option<String>) -> Result<(), String> {
+    if !matches!(answer, Answer::Always | Answer::AlwaysBackground) {
+        return done(&app, h.review_answer(id, answer, || Err("Confirmation required.".into())))
+    }
+    let password = Zeroizing::new(passphrase.unwrap_or_default());
+    if window.label() != MAIN { return Err("Open the main KeyHandoff window.".into()) }
+    let profile = app.state::<JobProfile>().0.clone();
+    let session = app.state::<Arc<Session>>().inner().clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        h.review_answer(id, answer, || {
+            let message = if answer == Answer::AlwaysBackground { "Always allow this command, including background runs" }
+                else { "Always allow this command to use the reviewed keys" };
+            confirm_access(&window, &profile, &password, message)?;
+            if !session.current().is_some_and(|current| Arc::ptr_eq(&current, &h.0)) {
+                return Err("Vault locked. Review again.".into())
+            }
+            Ok(())
+        })
+    }).await.map_err(|e| e.to_string())?;
+    done(&app, result)
 }
 
 #[tauri::command]
@@ -723,7 +807,7 @@ pub fn run() {
         .manage(updates.clone())
         .invoke_handler(tauri::generate_handler![
             automations, gate, open_site, suggest, set_up, unlock, recover, recovery_done, save_backup, restore_backup, lock, remember, set_lock_after, unlock_pin, add_pin, remove_pin, view, send_kept, send_kept_to_team, prepare_card, save_card_file, open_handoff_file, copy_card, save_team, delete_team, forget_contact, welcome, pick_folder, make_folder_team, join_team, close_invite, add_to_team, remove_from_team, turn_away, set_nearby, send_nearby, start_pairing, cancel_pairing, pair_with, confirm_pairing, share_with_folder_team, replace, keep_replacement, add, retry, paste, keep_own, pick_env_file, start_import, finish_import, close_import, copy_sealed, copy_request, drag_out, close_safe, set_keep,
-            forget, copy_pointer, set_hosts, set_name, answer, revoke_session, dismiss, ready, update_now,
+            forget, copy_pointer, set_hosts, set_name, hello_available, answer, revoke_session, dismiss, ready, update_now,
             typing_available, typing_view, start_typing, cancel_typing, type_key
         ])
         .setup(move |app| {

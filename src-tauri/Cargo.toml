@@ -62,7 +62,9 @@ objc2-core-graphics = { version = "0.3", default-features = false, features = ["
 
 # Same version Tauri already pulls in, so there is one copy of the crate.
 [target.'cfg(windows)'.dependencies]
+windows-future = "0.3.2"
 windows = { version = "0.62.2", features = [
+  "Security_Credentials_UI",
   "ApplicationModel_DataTransfer",
   "Foundation",
   "Foundation_Collections",

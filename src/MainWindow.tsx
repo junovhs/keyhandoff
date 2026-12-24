@@ -667,6 +667,21 @@ const approvalReasons: Record<NonNullable<ProgramView["miss"]>, string> = {
  * A program asks for kept keys, through a `handoff:` pointer or `keyhandoff run`.
  * The launch origin determines which approvals the sheet offers.
  */
+// This check only selects the prompt. Rust verifies availability again on submit.
+function useHello(enabled: boolean) {
+  const [hello, setHello] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (!enabled) return;
+    let active = true;
+    invoke<boolean>("hello_available").then(
+      available => { if (active) setHello(available); },
+      () => { if (active) setHello(null); },
+    );
+    return () => { active = false; };
+  }, [enabled]);
+  return hello;
+}
+
 function ProgramSheet({ program, run }: { program: ProgramView & { review_background?: boolean }; run: Run }) {
   const sheet = useRef<HTMLDivElement>(null);
   useEffect(() => void enter(sheet.current, "rise", 360), [program.path, program.folder, program.command]);
@@ -676,6 +691,20 @@ function ProgramSheet({ program, run }: { program: ProgramView & { review_backgr
   const repeat = claudeRepeat || agent === "Codex repeat runner";
   const review = program.review_background;
   const [background, setBackground] = useState(false);
+  const lasting = !agent && (review || !program.unattended || !!program.extends);
+  const hello = useHello(!!lasting);
+  const password = useRef<HTMLInputElement>(null);
+  const [confirming, setConfirming] = useState(false);
+  const allow = async (includeBackground: boolean) => {
+    if (confirming) return;
+    setConfirming(true);
+    const pending = invoke<void>("answer", {
+      id: program.id, answer: includeBackground ? "always-background" : "always",
+      passphrase: password.current?.value ?? "",
+    });
+    if (password.current) password.current.value = "";
+    try { await run(pending); } finally { setConfirming(false); }
+  };
   useEffect(() => setBackground(false), [program.id]);
   return (
     <div className="sheet" ref={sheet}>
@@ -735,6 +764,11 @@ function ProgramSheet({ program, run }: { program: ProgramView & { review_backgr
       {program.session && !repeat && (
         <button className="quiet" onClick={() => void run(api.answer(program.id, "30min"))}>Allow only this command for 30 min</button>
       )}
+      {lasting && (hello === false
+        ? <label className="help">Vault passphrase for lasting access
+            <input className="name-in" ref={password} type="password" autoComplete="off" />
+          </label>
+        : <p className="help">Lasting access requires verification{hello ? " with Windows Hello" : ""}.</p>)}
       <span className="grow-space" />
       <div className="btn-row">
         <button className="btn secondary" onClick={() => void run(api.answer(program.id, "deny"))}>Deny</button>
@@ -743,10 +777,10 @@ function ProgramSheet({ program, run }: { program: ProgramView & { review_backgr
           <button className="btn primary grow" onClick={() => void run(api.answer(program.id, "session"))}>Allow for 30 minutes</button>
         )}
         {!review && !agent && !program.unattended && (
-          <button className="btn primary grow" onClick={() => void run(api.answer(program.id, background ? "always-background" : "always"))}>Always allow</button>
+          <button className="btn primary grow" disabled={confirming} onClick={() => void allow(background)}>Always allow</button>
         )}
         {!agent && (review || (program.unattended && program.extends)) && (
-          <button className="btn primary grow" onClick={() => void run(api.answer(program.id, "always-background"))}>{review ? "Always allow in the background" : "Allow in the background"}</button>
+          <button className="btn primary grow" disabled={confirming} onClick={() => void allow(true)}>{review ? "Always allow in the background" : "Allow in the background"}</button>
         )}
       </div>
       {repeat && (
@@ -1309,7 +1343,8 @@ function AutomationDialog({ remembered, onClose, onSecurity }: { remembered: boo
   }
   const matching = events.filter(e => [e.subject,e.action,...e.keys].join(" ").toLowerCase().includes(filter.trim().toLowerCase()));
   const direct = choice?.action.startsWith("arm-direct/");
-  const needsPassword = choice?.action === "approve" || choice?.action.startsWith("arm");
+  const needsConfirmation = choice?.action === "approve" || choice?.action.startsWith("arm");
+  const hello = useHello(!!needsConfirmation);
   function setup(r: JobRow) {
     if (remembered) { onSecurity(); return; }
     if (r.delivery.blocked.length) return;
@@ -1367,8 +1402,9 @@ function AutomationDialog({ remembered, onClose, onSecurity }: { remembered: boo
             <input style={{width:16,height:16,flexShrink:0}} type="checkbox" required/>
             <span>I trust this job to receive the real keys while the vault is locked.</span>
           </label>}
-          {needsPassword && <>{!direct && <p className="job-warn">PowerShell receives the actual key values. Only approve scripts and folders you trust, including other files the script loads.</p>}
-            <label>Vault passphrase<input ref={password} type="password" autoComplete="off" required/></label></>}
+          {needsConfirmation && <>{!direct && <p className="job-warn">PowerShell receives the actual key values. Only approve scripts and folders you trust, including other files the script loads.</p>}
+            {hello === false ? <label>Vault passphrase<input ref={password} type="password" autoComplete="off" required/></label>
+              : <p>Confirm access{hello ? " with Windows Hello" : ""} to continue.</p>}</>}
           <button className="btn primary" disabled={busy}>{choice.title}</button>
           <button className="btn secondary" type="button" disabled={busy} onClick={() => change(null)}>Cancel</button>
         </form> : activity ? <>
