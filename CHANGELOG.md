@@ -6,6 +6,45 @@ creates a draft once both are on `main`.
 
 ## [Unreleased]
 
+## [0.4.5] - 2026-12-29
+
+### Office reliability, Windows Hello and repeat runners
+
+- **Welcome stays bound to the original team.** Team keys are now linked
+  by immutable team identity instead of display name, so recreating,
+  renaming or duplicating a team name cannot pull in another team's keys.
+  Ambiguous legacy entries pause Welcome until you explicitly relink or
+  unlink them, and Team view shows the exact recipient and keys to review
+  before sealing.
+- **Restored team keepers pause publishing until reconciled.** Restoring
+  a backup quarantines keeper folder teams (separately from program
+  approvals) so a removed member cannot receive new or rotated keys.
+  Removals persist even when the last member leaves or the folder is
+  offline, and missing, stale or conflicting folders block publishing
+  until you reconcile current members or start a safe new team.
+- **One-time receipts survive write failures.** Single, bundle and Nearby
+  receipts now commit durably through an encrypted local write-ahead log
+  before destroying the opening key, leaving either a retryable handoff
+  or one durable copy with no silent loss or duplicates.
+- **Spent card locks stay spent.** Reimporting an older or previously
+  used card no longer resets remaining sends, restored cards flag
+  uncertainty until a fresh card arrives, and failed sends do not burn
+  locks before the sealed file is written.
+- **Windows Hello for lasting permissions.** Approving lasting personal
+  and background permissions on Windows now requires Windows Hello,
+  falling back to your vault passphrase only when Hello is unavailable,
+  and rechecks the pending request, command and keys after confirmation.
+- **Optional Windows repeat runner for Codex and Claude Desktop.**
+  Explicit `--repeat` runs for a single Python script can be approved for
+  30 minutes under a verified Windows Codex Desktop or Claude Desktop Code
+  worker, pinned to the runner, folder, interpreter, script path and keys
+  with clear disclosure of rerun and edit risks. Ordinary shared-host
+  requests stay single-use.
+- **Clearer repeat prompts and flood protection.** Approval prompts
+  explain why a previous permission did not match or why an unverified
+  agent asked again, refuse overlapping repeat requests without sharing a
+  pending answer, and rate-limit rapid prompts per process.
+
 ## [0.4.4] - 2026-12-17
 
 ### Version history and startup
