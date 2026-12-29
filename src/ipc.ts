@@ -15,8 +15,12 @@ export interface KeyView {
   added_at: number;
   expires_at: number | null;
   keep: Keep;
-  /** The team it was shared with, if any. */
+  /** The team it was shared with, if any (legacy/display metadata). */
   team: string | null;
+  /** Display names of teams this key is explicitly bound to. */
+  teams: string[];
+  /** Non-null when this is an older name-only key that must be resolved before matching Welcome sends. */
+  legacy_team: string | null;
   /** The servers it's for: under `keyhandoff run` a program gets a stand-in that becomes the key only there. */
   hosts: string[];
 }
@@ -87,13 +91,37 @@ export interface ContactView {
   nearby: boolean;
 }
 
+export interface WelcomeKeyView {
+  id: string;
+  label: string;
+}
+
+export interface LegacyConflictView {
+  id: string;
+  label: string;
+  legacy_team: string;
+}
+
+export interface WelcomePreview {
+  team_id: string;
+  team_name: string;
+  recipient_id: string;
+  recipient_name: string;
+  recipient_computer: string;
+  sends_left: number;
+  keys: WelcomeKeyView[];
+  blocked_legacy: LegacyConflictView[];
+}
+
 /** A team on this computer: a name and some of your contacts. */
 export interface TeamView {
   id: string;
   name: string;
   members: ContactView[];
-  /** Keys you hold that were shared with this team. */
+  /** Keys you hold that are explicitly bound to this team. */
   keys: number;
+  /** Older name-only keys matching this team's name that freeze Welcome until resolved. */
+  legacy_conflicts: number;
 }
 
 /** Adding someone nearby. */
@@ -316,7 +344,9 @@ export const api = {
   /** Seal a key you already hold to a contact, or to every member of a team. */
   sendKept: (contact: string, key: string) => invoke<void>("send_kept", { contact, key }),
   sendKeptToTeam: (team: string, key: string) => invoke<void>("send_kept_to_team", { team, key }),
-  welcome: (team: string, member: string) => invoke<void>("welcome", { team, member }),
+  welcomePreview: (team: string, member: string) => invoke<WelcomePreview>("welcome_preview", { team, member }),
+  resolveLegacyTeamKey: (key: string, team: string | null) => invoke<void>("resolve_legacy_team_key", { key, team }),
+  welcome: (team: string, member: string, keys: string[]) => invoke<void>("welcome", { team, member, keys }),
   add: () => invoke<void>("add"),
   retry: () => invoke<void>("retry"),
   paste: () => invoke<void>("paste"),

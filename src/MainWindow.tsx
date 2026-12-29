@@ -21,6 +21,7 @@ import {
   type AlertView,
   type TeamView,
   type View,
+  type WelcomePreview,
 } from "./ipc";
 import { enter, flip, stagger } from "./motion";
 import { Gate } from "./Gate";
@@ -1215,23 +1216,108 @@ function TeamSheet({ team, contacts, run, onClose }: { team: TeamView | null; co
   const sheet = useRef<HTMLDivElement>(null);
   const [name, setName] = useState(team?.name ?? "");
   const [picked, setPicked] = useState<string[]>(team?.members.map((m) => m.id) ?? []);
+  const [review, setReview] = useState<WelcomePreview | null>(null);
   useEffect(() => void enter(sheet.current, "rise", 360), []);
   const saved = new Set(team?.members.map((m) => m.id) ?? []);
   const toggle = (id: string) => setPicked(picked.includes(id) ? picked.filter((p) => p !== id) : [...picked, id]);
   const save = () => void run(api.saveTeam(team?.id ?? null, name, picked).then(onClose));
+  const openReview = (memberId: string) => {
+    if (!team) return;
+    void run(api.welcomePreview(team.id, memberId).then((preview) => setReview(preview)));
+  };
+  const resolveLegacy = (keyId: string, targetTeamId: string | null) => {
+    if (!review) return;
+    void run(
+      api
+        .resolveLegacyTeamKey(keyId, targetTeamId)
+        .then(() => api.welcomePreview(review.team_id, review.recipient_id))
+        .then((next) => setReview(next)),
+    );
+  };
+  const sealWelcome = () => {
+    if (!review) return;
+    void run(
+      api
+        .welcome(
+          review.team_id,
+          review.recipient_id,
+          review.keys.map((k) => k.id),
+        )
+        .then(() => setReview(null)),
+    );
+  };
   // A new team can live in a folder the team already syncs instead.
   const shareFolder = () =>
     void run(
       api.pickFolder().then((folder) => (folder ? api.makeFolderTeam(name, folder).then(onClose) : undefined)),
     );
+  const canWelcome = !!team && (team.keys > 0 || team.legacy_conflicts > 0);
   return (
     <div className="sheet" ref={sheet}>
       <div className="hero">
         <h2 className="display md">{team ? team.name : "New team"}</h2>
         <p className="lede">
-          {team ? `You hold ${team.keys} ${team.keys === 1 ? "key" : "keys"} shared with this team.` : "Share a key with everyone on it at once."}
+          {team
+            ? `You hold ${team.keys} ${team.keys === 1 ? "key" : "keys"} shared with this team.`
+            : "Share a key with everyone on it at once."}
         </p>
       </div>
+      {team && team.legacy_conflicts > 0 && !review && (
+        <p className="help">
+          {team.legacy_conflicts} older name-only {team.legacy_conflicts === 1 ? "key matches" : "keys match"} {team.name}. Open Welcome to review and relink or keep unlinked before sending.
+        </p>
+      )}
+      {review && (
+        <div className="keys">
+          <div className="key-row">
+            <span className="who">
+              <span className="nm">Welcome for {review.recipient_name}</span>
+              <span className="meta mono">{review.recipient_computer} · {review.sends_left} sends left</span>
+            </span>
+          </div>
+          {review.blocked_legacy.length > 0 && (
+            <>
+              <p className="help">
+                Welcome is paused until each older name-only key matching {review.team_name} is resolved.
+              </p>
+              {review.blocked_legacy.map((legacy) => (
+                <div key={legacy.id} className="key-row">
+                  <span className="who">
+                    <span className="nm">{legacy.label}</span>
+                    <span className="meta">Legacy label: {legacy.legacy_team}</span>
+                  </span>
+                  <button className="use always" onClick={() => resolveLegacy(legacy.id, review.team_id)}>
+                    Link to {review.team_name}
+                  </button>
+                  <button className="use" onClick={() => resolveLegacy(legacy.id, null)}>
+                    Keep unlinked
+                  </button>
+                </div>
+              ))}
+            </>
+          )}
+          {review.keys.length > 0 ? (
+            <p className="help">Keys to seal ({review.keys.length}): {review.keys.map((k) => k.label).join(", ")}</p>
+          ) : (
+            <p className="help">No keys are linked to {review.team_name} yet.</p>
+          )}
+          {review.keys.length > 0 && review.sends_left < review.keys.length && (
+            <p className="help">
+              {review.recipient_name}'s card only has {review.sends_left} {review.sends_left === 1 ? "send" : "sends"} left, but {review.team_name} has {review.keys.length} {review.keys.length === 1 ? "key" : "keys"}. Ask {review.recipient_name} for a new card first.
+            </p>
+          )}
+          <div className="btn-row">
+            <button className="btn secondary" onClick={() => setReview(null)}>Back</button>
+            <button
+              className="btn primary grow"
+              disabled={review.blocked_legacy.length > 0 || review.keys.length === 0 || review.sends_left < review.keys.length}
+              onClick={sealWelcome}
+            >
+              Seal welcome
+            </button>
+          </div>
+        </div>
+      )}
       <input className="name-in" value={name} maxLength={64} placeholder="Team name" aria-label="Team name" onChange={(e) => setName(e.target.value)} />
       <div className="keys">
         {contacts.map((c) => (
@@ -1245,8 +1331,8 @@ function TeamSheet({ team, contacts, run, onClose }: { team: TeamView | null; co
                 <span className="meta">{c.sends_left} sends left</span>
               </span>
             </button>
-            {team && saved.has(c.id) && team.keys > 0 && (
-              <button className="use always" onClick={() => void run(api.welcome(team.id, c.id))} title={`Send ${c.name} every team key you hold`}>
+            {canWelcome && saved.has(c.id) && (
+              <button className="use always" onClick={() => openReview(c.id)} title={`Review keys to send ${c.name}`}>
                 Welcome
               </button>
             )}

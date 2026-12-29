@@ -35,6 +35,36 @@ impl Keep {
     }
 }
 
+/// What kind of team context a key is bound to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamLinkKind {
+    /// A local team owned on this computer (`Team.id`, local public identity).
+    LocalTeam,
+    /// A shared-folder team (`FolderTeam.id`, `FolderTeam.keeper`).
+    FolderTeam,
+}
+
+/// Immutable binding between a kept key and a team in its issuing context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamLink {
+    pub kind: TeamLinkKind,
+    pub team_id: [u8; 16],
+    pub issuer: [u8; 32],
+}
+
+/// Where a key's team association came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamSource {
+    /// Explicitly linked by this computer (local share, folder share/sync, or manual relink).
+    Managed,
+    /// Received in an incoming bundle whose team name is unverified display text.
+    IncomingBundle,
+    /// Explicitly kept unlinked when resolving a legacy name-only item.
+    Unlinked,
+}
+
 /// A kept key: name, source and dates are readable; the value is sealed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Item {
@@ -47,9 +77,16 @@ pub struct Item {
     pub added_at: u64,
     pub keep: Keep,
     pub expires_at: Option<u64>,
-    /// The team it was shared with, if any.
+    /// Legacy/display metadata only; never use for Welcome authorization.
     #[serde(default)]
     pub team: Option<String>,
+    /// Immutable team bindings, deduplicated by `(kind, team_id, issuer)`.
+    #[serde(default)]
+    pub team_links: Vec<TeamLink>,
+    /// Provenance of the team association, distinguishing managed links from
+    /// unverified incoming bundles and explicitly unlinked legacy items.
+    #[serde(default)]
+    pub team_source: Option<TeamSource>,
     /// The servers it's for. A program started by `keyhandoff run` gets a
     /// placeholder, swapped for the key only inside a TLS connection whose
     /// certificate is valid for one of these. Initially filled from the
@@ -63,6 +100,23 @@ pub struct Item {
     pub ca: Option<std::path::PathBuf>,
     nonce: [u8; 12],
     sealed: Vec<u8>,
+}
+
+impl Item {
+    pub fn has_team_link(&self, kind: TeamLinkKind, team_id: [u8; 16], issuer: [u8; 32]) -> bool {
+        self.team_links.iter().any(|l| l.kind == kind && l.team_id == team_id && l.issuer == issuer)
+    }
+
+    /// True for pre-OFFICE-01 items that only have a display team name and no
+    /// immutable link or provenance.
+    pub fn is_legacy_team_item(&self) -> bool {
+        self.team.is_some() && self.team_links.is_empty() && self.team_source.is_none()
+    }
+
+    /// True when this legacy name-only item's display name matches `team_name`.
+    pub fn matches_legacy_team_name(&self, team_name: &str) -> bool {
+        self.is_legacy_team_item() && self.team.as_deref().is_some_and(|t| same_name(t, team_name))
+    }
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -126,6 +180,8 @@ impl Vault {
             keep,
             expires_at: keep.expires_at(now),
             team: None,
+            team_links: Vec::new(),
+            team_source: None,
             hosts: crate::placeholder::known_hosts(secret.expose()),
             ca: None,
             nonce,
@@ -154,11 +210,54 @@ impl Vault {
         true
     }
 
-    /// File a kept key under a team.
-    pub fn set_team(&mut self, id: [u8; 16], team: &str) {
-        if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
-            item.team = Some(team.to_string());
+    /// Bind a kept key to an immutable team link without overwriting links
+    /// to other teams. Updates `team` as display metadata.
+    pub fn add_team_link(&mut self, id: [u8; 16], link: TeamLink, display_team: &str) -> bool {
+        let Some(item) = self.items.iter_mut().find(|i| i.id == id) else { return false };
+        if !item.team_links.iter().any(|l| l.kind == link.kind && l.team_id == link.team_id && l.issuer == link.issuer) {
+            item.team_links.push(link);
         }
+        item.team_source = Some(TeamSource::Managed);
+        item.team = Some(display_team.to_string());
+        true
+    }
+
+    /// Record unverified display metadata for a key received in an incoming
+    /// bundle. Leaves `team_links` empty so it can never authorize or freeze
+    /// local Welcome sends.
+    pub fn set_incoming_team(&mut self, id: [u8; 16], display_team: &str) {
+        if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
+            item.team = Some(display_team.to_string());
+            item.team_source = Some(TeamSource::IncomingBundle);
+        }
+    }
+
+    /// Explicitly mark a kept key as unlinked without deleting it.
+    pub fn set_team_unlinked(&mut self, id: [u8; 16]) -> bool {
+        let Some(item) = self.items.iter_mut().find(|i| i.id == id) else { return false };
+        item.team = None;
+        item.team_source = Some(TeamSource::Unlinked);
+        true
+    }
+
+    /// Remove matching team links from every item in the vault. Items whose
+    /// last link is removed are marked `Unlinked` with `team = None` so they
+    /// never turn into legacy name-only conflicts. Returns the ids of items
+    /// whose links were removed.
+    pub fn remove_team_links(&mut self, kind: TeamLinkKind, team_id: [u8; 16], issuer: [u8; 32]) -> Vec<[u8; 16]> {
+        let mut touched = Vec::new();
+        for item in &mut self.items {
+            let before = item.team_links.len();
+            item.team_links.retain(|l| !(l.kind == kind && l.team_id == team_id && l.issuer == issuer));
+            if item.team_links.len() != before {
+                if item.team_links.is_empty() {
+                    item.team = None;
+                    item.team_source = Some(TeamSource::Unlinked);
+                }
+                touched.push(item.id);
+            }
+        }
+        touched
     }
 
     /// Change how long an item is kept, counted from when it was added.

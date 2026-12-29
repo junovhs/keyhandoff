@@ -548,8 +548,18 @@ fn turn_away(app: AppHandle, h: H, team: String, member: String) -> Result<(), S
 }
 
 #[tauri::command]
-fn welcome(app: AppHandle, h: H, team: String, member: String) -> Result<(), String> {
-    done(&app, h.welcome(&team, &member))
+fn welcome_preview(h: H, team: String, member: String) -> Result<core::WelcomePreview, String> {
+    h.welcome_preview(&team, &member)
+}
+
+#[tauri::command]
+fn resolve_legacy_team_key(app: AppHandle, h: H, key: String, team: Option<String>) -> Result<(), String> {
+    done(&app, h.resolve_legacy_team_key(&key, team.as_deref()))
+}
+
+#[tauri::command]
+fn welcome(app: AppHandle, h: H, team: String, member: String, keys: Vec<String>) -> Result<(), String> {
+    done(&app, h.welcome_reviewed(&team, &member, &keys))
 }
 
 #[tauri::command]
@@ -806,7 +816,7 @@ pub fn run() {
         .manage(Arc::new(typing::Typing::default()))
         .manage(updates.clone())
         .invoke_handler(tauri::generate_handler![
-            automations, gate, open_site, suggest, set_up, unlock, recover, recovery_done, save_backup, restore_backup, lock, remember, set_lock_after, unlock_pin, add_pin, remove_pin, view, send_kept, send_kept_to_team, prepare_card, save_card_file, open_handoff_file, copy_card, save_team, delete_team, forget_contact, welcome, pick_folder, make_folder_team, join_team, close_invite, add_to_team, remove_from_team, turn_away, set_nearby, send_nearby, start_pairing, cancel_pairing, pair_with, confirm_pairing, share_with_folder_team, replace, keep_replacement, add, retry, paste, keep_own, pick_env_file, start_import, finish_import, close_import, copy_sealed, copy_request, drag_out, close_safe, set_keep,
+            automations, gate, open_site, suggest, set_up, unlock, recover, recovery_done, save_backup, restore_backup, lock, remember, set_lock_after, unlock_pin, add_pin, remove_pin, view, send_kept, send_kept_to_team, prepare_card, save_card_file, open_handoff_file, copy_card, save_team, delete_team, forget_contact, welcome_preview, resolve_legacy_team_key, welcome, pick_folder, make_folder_team, join_team, close_invite, add_to_team, remove_from_team, turn_away, set_nearby, send_nearby, start_pairing, cancel_pairing, pair_with, confirm_pairing, share_with_folder_team, replace, keep_replacement, add, retry, paste, keep_own, pick_env_file, start_import, finish_import, close_import, copy_sealed, copy_request, drag_out, close_safe, set_keep,
             forget, copy_pointer, set_hosts, set_name, hello_available, answer, revoke_session, dismiss, ready, update_now,
             typing_available, typing_view, start_typing, cancel_typing, type_key
         ])

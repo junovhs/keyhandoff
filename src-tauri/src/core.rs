@@ -22,7 +22,7 @@ use crate::folder;
 use crate::nearby::{self, Nearby, OnObject};
 use crate::store::{Alert, Approval, Overnight, Contact, FolderTeam, Role, RunRecord, Settings, Store, Team, Tripwire};
 use rand_core::{OsRng, RngCore};
-use crate::vault::{Item, Keep, Vault};
+use crate::vault::{Item, Keep, TeamLink, TeamLinkKind, Vault};
 use zeroize::Zeroizing;
 
 /// Safe Copy disarms itself after this long.
@@ -282,8 +282,13 @@ pub struct KeyView {
     pub added_at: u64,
     pub expires_at: Option<u64>,
     pub keep: Keep,
-    /// The team it was shared with, if any.
+    /// The team it was shared with, if any (legacy/display metadata).
     pub team: Option<String>,
+    /// Display names of teams this key is explicitly bound to.
+    pub teams: Vec<String>,
+    /// Non-null when this is a pre-OFFICE-01 name-only key that must be
+    /// explicitly relinked or kept unlinked before matching Welcome sends.
+    pub legacy_team: Option<String>,
     /// The servers it's for; a program started by `keyhandoff run` gets a
     /// placeholder that becomes the key only on a connection to one of them.
     pub hosts: Vec<String>,
@@ -405,8 +410,37 @@ pub struct TeamView {
     pub id: String,
     pub name: String,
     pub members: Vec<ContactView>,
-    /// Keys you hold that were shared with this team.
+    /// Keys you hold that are explicitly bound to this team.
     pub keys: usize,
+    /// Legacy name-only keys matching this team's display name that freeze
+    /// Welcome until explicitly relinked or kept unlinked.
+    pub legacy_conflicts: usize,
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq)]
+pub struct WelcomeKeyView {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq)]
+pub struct LegacyConflictView {
+    pub id: String,
+    pub label: String,
+    pub legacy_team: String,
+}
+
+/// Review payload shown before sealing a Welcome bundle.
+#[derive(Serialize, Debug, Clone, PartialEq)]
+pub struct WelcomePreview {
+    pub team_id: String,
+    pub team_name: String,
+    pub recipient_id: String,
+    pub recipient_name: String,
+    pub recipient_computer: String,
+    pub sends_left: usize,
+    pub keys: Vec<WelcomeKeyView>,
+    pub blocked_legacy: Vec<LegacyConflictView>,
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq)]
@@ -632,8 +666,10 @@ impl Handoff {
         let (label, secret) = core.kept(key_id)?;
         let team = core.teams.iter().find(|t| hex(&t.id) == team_id).ok_or("That team is no longer here.")?.clone();
         let (file, text) = core.seal_bundle(&team, &label, &secret)?;
-        core.invalidate_job_key(parse_id(key_id)?)?;
-        core.vault.set_team(parse_id(key_id)?, &team.name);
+        let id = parse_id(key_id)?;
+        core.invalidate_job_key(id)?;
+        let link = core.local_team_link(team.id);
+        core.vault.add_team_link(id, link, &team.name);
         core.store.save_vault(&core.vault)?;
         let used_up = core.used_up(&team.members);
         core.safe = Safe::Sealed { for_name: team.name, team: true, file, text, used_up, to: None };
@@ -675,16 +711,25 @@ impl Handoff {
         core.contacts.retain(|c| c.identity != identity);
         core.store.save_contacts(&core.contacts)?;
         core.teams.iter_mut().for_each(|t| t.members.retain(|m| *m != identity));
+        let pruned: Vec<([u8; 16], String)> = core.teams.iter().filter(|t| t.members.is_empty()).map(|t| (t.id, t.name.clone())).collect();
         core.teams.retain(|t| !t.members.is_empty());
         core.store.save_teams(&core.teams)?;
+        if !pruned.is_empty() {
+            core.remove_local_team_links(&pruned)?;
+        }
         core.notice = Some(format!("Forgot {name}. Keys you already sent stay with {name}."));
         Ok(())
     }
 
     pub fn delete_team(&self, id: &str) -> Result<(), String> {
         let mut core = self.lock();
+        let removed: Vec<([u8; 16], String)> = core.teams.iter().filter(|t| hex(&t.id) == id).map(|t| (t.id, t.name.clone())).collect();
         core.teams.retain(|t| hex(&t.id) != id);
-        core.store.save_teams(&core.teams)
+        core.store.save_teams(&core.teams)?;
+        if !removed.is_empty() {
+            core.remove_local_team_links(&removed)?;
+        }
+        Ok(())
     }
 
     /// Turn Nearby on or off. On, this computer can be found on the local
@@ -908,6 +953,11 @@ impl Handoff {
         let index = core.keeping(team_id)?;
         let label = core.vault.items().iter().find(|i| i.id == id).map(|i| i.label.clone()).ok_or("That key is no longer here.")?;
         let name = core.folder_teams[index].name.clone();
+        let folder_link = TeamLink {
+            kind: TeamLinkKind::FolderTeam,
+            team_id: core.folder_teams[index].id,
+            issuer: core.folder_teams[index].keeper,
+        };
         let Role::Keeper { keys, members, .. } = &mut core.folder_teams[index].role else { unreachable!("keeping") };
         if members.is_empty() {
             return Err(format!("No one is on {name} yet. Add people when they ask to join."));
@@ -916,7 +966,7 @@ impl Handoff {
             keys.push(id);
         }
         core.invalidate_job_key(id)?;
-        core.vault.set_team(id, &name);
+        core.vault.add_team_link(id, folder_link, &name);
         core.store.save_vault(&core.vault)?;
         core.write_team(index)?;
         core.notice = Some(format!("{label} is shared with {name}. Everyone on it gets it through the folder."));
@@ -998,33 +1048,98 @@ impl Handoff {
         core.save_folder_teams()
     }
 
-    /// Welcome someone to a team: every key you hold that was shared with the
-    /// team, sealed to them in one file on the clipboard.
-    pub fn welcome(&self, team_id: &str, member: &str) -> Result<(), String> {
+    /// Preview exactly who will receive which keys for a team Welcome, and
+    /// list any legacy name-only keys that freeze the send until resolved.
+    pub fn welcome_preview(&self, team_id: &str, member: &str) -> Result<WelcomePreview, String> {
+        let core = self.lock();
+        let (team, contact) = core.welcome_target(team_id, member)?;
+        let t = now();
+        let sends_left = unexpired_locks(&contact, t).len();
+        let keys = core
+            .linked_team_items(&team)
+            .into_iter()
+            .map(|i| WelcomeKeyView { id: hex(&i.id), label: i.label })
+            .collect();
+        let blocked_legacy = core.legacy_conflicts_for(&team);
+        let recipient_computer = PublicIdentity::from_bytes(contact.identity).map(|p| p.fingerprint()).unwrap_or_default();
+        Ok(WelcomePreview {
+            team_id: hex(&team.id),
+            team_name: team.name,
+            recipient_id: hex32(&contact.identity),
+            recipient_name: contact.name,
+            recipient_computer,
+            sends_left,
+            keys,
+            blocked_legacy,
+        })
+    }
+
+    /// Explicitly resolve a legacy name-only key without deleting it.
+    /// `Some(team_id)` binds it to that local team; `None` keeps it unlinked.
+    pub fn resolve_legacy_team_key(&self, key_id: &str, team_id: Option<&str>) -> Result<(), String> {
         let mut core = self.lock();
-        let team = core.teams.iter().find(|t| hex(&t.id) == team_id).ok_or("That team is no longer here.")?.clone();
-        let items: Vec<Item> = core.vault.items().iter().filter(|i| i.team.as_deref() == Some(team.name.as_str())).cloned().collect();
+        let id = parse_id(key_id)?;
+        let item = core.vault.items().iter().find(|i| i.id == id).ok_or("That key is no longer here.")?;
+        if !item.is_legacy_team_item() {
+            return Err("That key does not need legacy team resolution.".into());
+        }
+        match team_id {
+            Some(tid) => {
+                let team = core.teams.iter().find(|t| hex(&t.id) == tid).ok_or("That team is no longer here.")?.clone();
+                let link = core.local_team_link(team.id);
+                core.vault.add_team_link(id, link, &team.name);
+            }
+            None => {
+                core.vault.set_team_unlinked(id);
+            }
+        }
+        core.store.save_vault(&core.vault)
+    }
+
+    /// Welcome someone to a team after reviewing the exact recipient and key set.
+    /// Rechecks current membership, legacy freeze, unexpired locks, and exact
+    /// key-ID set equality before sealing.
+    pub fn welcome_reviewed(&self, team_id: &str, member: &str, expected_key_ids: &[String]) -> Result<(), String> {
+        let mut core = self.lock();
+        let (team, contact) = core.welcome_target(team_id, member)?;
+        let conflicts = core.legacy_conflicts_for(&team);
+        if !conflicts.is_empty() {
+            return Err(format!(
+                "Welcome to {} is paused until {} older name-only {} resolved. Relink or keep unlinked first.",
+                team.name,
+                conflicts.len(),
+                if conflicts.len() == 1 { "key is" } else { "keys are" }
+            ));
+        }
+        let items = core.linked_team_items(&team);
         if items.is_empty() {
             return Err(format!("You hold no keys shared with {} yet.", team.name));
         }
-        let contact = core.contacts.iter().find(|c| hex32(&c.identity) == member).ok_or("That contact is no longer here.")?.clone();
-        if contact.locks.len() < items.len() {
+        let actual_ids: std::collections::BTreeSet<String> = items.iter().map(|i| hex(&i.id)).collect();
+        let expected_ids: std::collections::BTreeSet<String> = expected_key_ids.iter().cloned().collect();
+        if expected_ids.len() != expected_key_ids.len() || actual_ids != expected_ids {
+            return Err("The keys for this team changed before sealing. Review Welcome again.".into());
+        }
+        let t = now();
+        let locks = unexpired_locks(&contact, t);
+        if locks.len() < items.len() {
             return Err(format!(
                 "{}'s card has {} sends left and {} has {} keys. Ask {} for a new card.",
                 contact.name,
-                contact.locks.len(),
+                locks.len(),
                 team.name,
                 items.len(),
                 contact.name
             ));
         }
         let mut parts = Vec::with_capacity(items.len());
-        for (item, lock) in items.iter().zip(&contact.locks) {
+        let mut used = Vec::with_capacity(items.len());
+        for (item, lock) in items.iter().zip(&locks) {
             let secret = core.vault.secret(item.id).ok_or("A team key couldn't be opened.")?;
             let request = Request::parse(lock).map_err(|e| e.to_string())?;
             let payload = Payload { label: item.label.clone(), note: core.settings.name.clone(), secret };
-            parts.push(keyhandoff_seal::seal(&core.identity, &request, &payload, now()).map_err(|e| e.to_string())?);
-            core.use_lock(request.id())?;
+            parts.push(keyhandoff_seal::seal(&core.identity, &request, &payload, t).map_err(|e| e.to_string())?);
+            used.push(request.id());
         }
         let bundle = Bundle::new(&team.name, &parts).map_err(|e| e.to_string())?;
         let line = format!("{}'s {} keys for {}. Only {}'s computer can open them, once each.", team.name, items.len(), contact.name, contact.name);
@@ -1032,8 +1147,28 @@ impl Handoff {
         let file = core.outbox.join(file_name(&format!("{} keys for", team.name), &contact.name));
         os::write_private(&file, text.as_bytes()).map_err(|e| e.to_string())?;
         (self.clipboard.offer)(&file, text)?;
+        for id in used {
+            core.use_lock(id)?;
+        }
         core.notice = Some(format!("Copied {}'s welcome: {} {} keys. Send it to {}.", contact.name, items.len(), team.name, contact.name));
         Ok(())
+    }
+
+    /// Welcome someone to a team: every key you hold that is explicitly bound
+    /// to the team, sealed to them in one file on the clipboard.
+    #[cfg(test)]
+    pub fn welcome(&self, team_id: &str, member: &str) -> Result<(), String> {
+        let preview = self.welcome_preview(team_id, member)?;
+        if !preview.blocked_legacy.is_empty() {
+            return Err(format!(
+                "Welcome to {} is paused until {} older name-only {} resolved. Relink or keep unlinked first.",
+                preview.team_name,
+                preview.blocked_legacy.len(),
+                if preview.blocked_legacy.len() == 1 { "key is" } else { "keys are" }
+            ));
+        }
+        let ids: Vec<String> = preview.keys.into_iter().map(|k| k.id).collect();
+        self.welcome_reviewed(team_id, member, &ids)
     }
 
     /// The request or sealed file to drag out, with its text.
@@ -2003,7 +2138,8 @@ impl Core {
             *version = state.version();
             *members = state.members().iter().map(|m| m.name.clone()).collect();
             team.name = state.team().to_string();
-            news.extend(take_team_keys(&mut self.vault, team.name.as_str(), &team.keeper_name, &state.keeper().fingerprint(), keys, payloads, self.settings.keep));
+            let folder_link = TeamLink { kind: TeamLinkKind::FolderTeam, team_id: team.id, issuer: team.keeper };
+            news.extend(take_team_keys(&mut self.vault, team.name.as_str(), folder_link, &team.keeper_name, &state.keeper().fingerprint(), keys, payloads, self.settings.keep));
             changed = true;
         }
         if !changed {
@@ -2059,6 +2195,52 @@ impl Core {
         team.members.iter().filter_map(|m| self.contacts.iter().find(|c| c.identity == *m)).collect()
     }
 
+    fn local_team_link(&self, team_id: [u8; 16]) -> TeamLink {
+        TeamLink { kind: TeamLinkKind::LocalTeam, team_id, issuer: *self.identity.public().as_bytes() }
+    }
+
+    fn linked_team_items(&self, team: &Team) -> Vec<Item> {
+        let link = self.local_team_link(team.id);
+        self.vault.items().iter().filter(|i| i.has_team_link(link.kind, link.team_id, link.issuer)).cloned().collect()
+    }
+
+    fn legacy_conflicts_for(&self, team: &Team) -> Vec<LegacyConflictView> {
+        self.vault
+            .items()
+            .iter()
+            .filter(|i| i.matches_legacy_team_name(&team.name))
+            .map(|i| LegacyConflictView {
+                id: hex(&i.id),
+                label: i.label.clone(),
+                legacy_team: i.team.clone().unwrap_or_default(),
+            })
+            .collect()
+    }
+
+    fn welcome_target(&self, team_id: &str, member: &str) -> Result<(Team, Contact), String> {
+        let team = self.teams.iter().find(|t| hex(&t.id) == team_id).ok_or("That team is no longer here.")?.clone();
+        let member_id = parse_identity(member)?;
+        if !team.members.contains(&member_id) {
+            return Err(format!("That person is no longer on {}.", team.name));
+        }
+        let contact = self.contacts.iter().find(|c| c.identity == member_id).ok_or("That contact is no longer here.")?.clone();
+        Ok((team, contact))
+    }
+
+    fn remove_local_team_links(&mut self, removed: &[([u8; 16], String)]) -> Result<(), String> {
+        let issuer = *self.identity.public().as_bytes();
+        let mut changed = false;
+        for (team_id, _) in removed {
+            if !self.vault.remove_team_links(TeamLinkKind::LocalTeam, *team_id, issuer).is_empty() {
+                changed = true;
+            }
+        }
+        if changed {
+            self.store.save_vault(&self.vault)?;
+        }
+        Ok(())
+    }
+
     /// A kept key's name and value, for sending it on.
     fn kept(&self, key_id: &str) -> Result<(String, Secret), String> {
         let id = parse_id(key_id)?;
@@ -2110,7 +2292,7 @@ impl Core {
             };
             from = Some(opened.payload.note.clone()).filter(|n| !n.is_empty());
             let id = self.vault.add(&opened.payload.label, from.clone(), Some(opened.sender.fingerprint()), &opened.payload.secret, self.settings.keep, t);
-            self.vault.set_team(id, bundle.team());
+            self.vault.set_incoming_team(id, bundle.team());
             self.vault.mark_opened(part.request_id());
             kept.push(id);
         }
@@ -2441,7 +2623,7 @@ impl Core {
     }
 
     fn view(&self) -> View {
-        let keys: Vec<KeyView> = self.vault.items().iter().rev().map(key_view).collect();
+        let keys: Vec<KeyView> = self.vault.items().iter().rev().map(|item| self.key_view(item)).collect();
         let accepted = self.accepted.and_then(|id| keys.iter().find(|k| k.id == hex(&id)).cloned());
         View {
             name: self.settings.name.clone(),
@@ -2502,7 +2684,43 @@ impl Core {
             id: hex(&team.id),
             name: team.name.clone(),
             members: self.team_members(team).into_iter().map(|c| self.contact_view(c)).collect(),
-            keys: self.vault.items().iter().filter(|i| i.team.as_deref() == Some(team.name.as_str())).count(),
+            keys: self.linked_team_items(team).len(),
+            legacy_conflicts: self.legacy_conflicts_for(team).len(),
+        }
+    }
+
+    fn key_view(&self, item: &Item) -> KeyView {
+        let local_pub = *self.identity.public().as_bytes();
+        let mut teams = Vec::new();
+        for link in &item.team_links {
+            let name = match link.kind {
+                TeamLinkKind::LocalTeam if link.issuer == local_pub => {
+                    self.teams.iter().find(|t| t.id == link.team_id).map(|t| t.name.clone())
+                }
+                TeamLinkKind::FolderTeam => {
+                    self.folder_teams.iter().find(|t| t.id == link.team_id && t.keeper == link.issuer).map(|t| t.name.clone())
+                }
+                _ => None,
+            };
+            if let Some(name) = name {
+                if !teams.contains(&name) {
+                    teams.push(name);
+                }
+            }
+        }
+        let legacy_team = if item.is_legacy_team_item() { item.team.clone() } else { None };
+        let team = teams.first().cloned().or_else(|| item.team.clone());
+        KeyView {
+            id: hex(&item.id),
+            label: item.label.clone(),
+            from: item.from.clone(),
+            added_at: item.added_at,
+            expires_at: item.expires_at,
+            keep: item.keep,
+            team,
+            teams,
+            legacy_team,
+            hosts: item.hosts.clone(),
         }
     }
 
@@ -2585,17 +2803,8 @@ impl Core {
     }
 }
 
-fn key_view(item: &Item) -> KeyView {
-    KeyView {
-        id: hex(&item.id),
-        label: item.label.clone(),
-        from: item.from.clone(),
-        added_at: item.added_at,
-        expires_at: item.expires_at,
-        keep: item.keep,
-        team: item.team.clone(),
-        hosts: item.hosts.clone(),
-    }
+fn unexpired_locks(contact: &Contact, t: u64) -> Vec<Vec<u8>> {
+    contact.locks.iter().filter(|l| Request::parse(l).is_ok_and(|r| !r.is_expired(t))).cloned().collect()
 }
 
 /// Bring a team version's keys into the vault: new ones are added under the
@@ -2605,6 +2814,7 @@ fn key_view(item: &Item) -> KeyView {
 fn take_team_keys(
     vault: &mut Vault,
     team: &str,
+    folder_link: TeamLink,
     keeper: &str,
     sender: &str,
     held: &mut Vec<(String, [u8; 16])>,
@@ -2621,11 +2831,12 @@ fn take_team_keys(
                     vault.replace(*id, &p.secret);
                     news.push(format!("{} was updated by {keeper}.", p.label));
                 }
+                vault.add_team_link(*id, folder_link, team);
                 next.push((p.label.clone(), *id));
             }
             None => {
                 let id = vault.add(&p.label, Some(keeper.to_string()), Some(sender.to_string()), &p.secret, keep, now());
-                vault.set_team(id, team);
+                vault.add_team_link(id, folder_link, team);
                 next.push((p.label.clone(), id));
                 added += 1;
             }
@@ -2888,6 +3099,310 @@ mod tests {
         app.handoff.close_safe();
         assert!(!file.exists(), "the sender keeps no sealed file after Done");
         kept
+    }
+
+    fn app_with_key(name: &str, raw_key: [u8; 32]) -> App {
+        let data = temp(name);
+        os::private_dir(&data).unwrap();
+        let outbox = data.join("outbox");
+        let store = Store::in_dir(&data, MasterKey(Zeroizing::new(raw_key)));
+        let settings = Settings { name: name.into(), ..Settings::default() };
+        let handoff = Handoff::open(store, settings, outbox.clone(), fake(), Box::new(|| {})).unwrap();
+        handoff.interactive_fixture.store(true, Ordering::Relaxed);
+        App { handoff, data, outbox }
+    }
+
+    fn reopen_app(app: &App, raw_key: [u8; 32]) -> Arc<Handoff> {
+        let store = Store::in_dir(&app.data, MasterKey(Zeroizing::new(raw_key)));
+        let settings = app.handoff.lock().settings.clone();
+        Handoff::open(store, settings, app.outbox.clone(), fake(), Box::new(|| {})).unwrap()
+    }
+
+    #[test]
+    fn office_01_delete_and_recreate_same_name_excludes_deleted_team_keys() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let (ben, ann, priya) = (app("Ben"), app("Ann"), app("Priya"));
+        let first = give_card(&ann, &ben);
+        let second = give_card(&priya, &ben);
+        let original = ben.handoff.save_team(None, "Operations", &[first]).unwrap();
+        let orig_id = hold(&ben, "Original example", b"synthetic-original");
+        ben.handoff.send_kept_to_team(&original, &orig_id).unwrap();
+        ben.handoff.close_safe();
+
+        ben.handoff.delete_team(&original).unwrap();
+        let replacement = ben.handoff.save_team(None, "Operations", &[second.clone()]).unwrap();
+        assert_ne!(original, replacement);
+
+        let team_view = ben.handoff.view().teams.into_iter().find(|t| t.id == replacement).unwrap();
+        assert_eq!(team_view.keys, 0);
+        assert_eq!(team_view.legacy_conflicts, 0);
+        assert!(ben.handoff.welcome(&replacement, &second).is_err(), "replacement team must not include deleted team keys");
+
+        // Sharing a new key with the replacement team sends only the reviewed key with exact value.
+        let new_id = hold(&ben, "Replacement key", b"synthetic-replacement");
+        ben.handoff.send_kept_to_team(&replacement, &new_id).unwrap();
+        ben.handoff.close_safe();
+        let preview = ben.handoff.welcome_preview(&replacement, &second).unwrap();
+        assert_eq!(preview.keys.iter().map(|k| k.label.as_str()).collect::<Vec<_>>(), ["Replacement key"]);
+        assert!(preview.blocked_legacy.is_empty());
+        assert_eq!(preview.recipient_computer, priya.handoff.view().computer);
+        ben.handoff.welcome_reviewed(&replacement, &second, &[new_id]).unwrap();
+        let (file, _) = offered();
+        priya.handoff.open_path(&file).unwrap();
+        assert!(priya.handoff.view().keys.iter().any(|k| k.label == "Replacement key"));
+        assert!(!priya.handoff.view().keys.iter().any(|k| k.label == "Original example"));
+        let priya_key_id = priya.handoff.lock().vault.find("Replacement key").unwrap();
+        assert_eq!(priya.handoff.lock().vault.secret(priya_key_id).unwrap().expose(), b"synthetic-replacement");
+
+        for d in [ben.data, ann.data, priya.data] { let _ = fs::remove_dir_all(d); }
+    }
+
+    #[test]
+    fn office_01_duplicate_names_and_rename_stay_bound_to_team_id() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let (ben, ann, priya) = (app("Ben"), app("Ann"), app("Priya"));
+        let ann_id = give_card(&ann, &ben);
+        let priya_id = give_card(&priya, &ben);
+
+        let ops_a = ben.handoff.save_team(None, "Operations", &[ann_id.clone()]).unwrap();
+        let ops_b = ben.handoff.save_team(None, "Operations", &[priya_id.clone()]).unwrap();
+        assert_ne!(ops_a, ops_b);
+
+        let key_a = hold(&ben, "Ops A key", b"synthetic-ops-a");
+        let key_b = hold(&ben, "Ops B key", b"synthetic-ops-b");
+        ben.handoff.send_kept_to_team(&ops_a, &key_a).unwrap();
+        ben.handoff.close_safe();
+        ben.handoff.send_kept_to_team(&ops_b, &key_b).unwrap();
+        ben.handoff.close_safe();
+
+        // Rename team A to Platform; both stay strictly isolated by ID.
+        ben.handoff.save_team(Some(&ops_a), "Platform", &[ann_id.clone()]).unwrap();
+
+        let prev_a = ben.handoff.welcome_preview(&ops_a, &ann_id).unwrap();
+        let prev_b = ben.handoff.welcome_preview(&ops_b, &priya_id).unwrap();
+        assert_eq!(prev_a.team_name, "Platform");
+        assert_eq!(prev_a.keys.iter().map(|k| k.label.as_str()).collect::<Vec<_>>(), ["Ops A key"]);
+        assert_eq!(prev_b.team_name, "Operations");
+        assert_eq!(prev_b.keys.iter().map(|k| k.label.as_str()).collect::<Vec<_>>(), ["Ops B key"]);
+
+        ben.handoff.welcome(&ops_b, &priya_id).unwrap();
+        let (file, _) = offered();
+        priya.handoff.open_path(&file).unwrap();
+        assert!(priya.handoff.view().keys.iter().any(|k| k.label == "Ops B key"));
+        assert!(!priya.handoff.view().keys.iter().any(|k| k.label == "Ops A key"));
+        let priya_ops_b = priya.handoff.lock().vault.find("Ops B key").unwrap();
+        assert_eq!(priya.handoff.lock().vault.secret(priya_ops_b).unwrap().expose(), b"synthetic-ops-b");
+
+        // Also welcome Ann to renamed ops_a ("Platform").
+        ben.handoff.welcome_reviewed(&ops_a, &ann_id, &[key_a]).unwrap();
+        let (file_a, _) = offered();
+        ann.handoff.open_path(&file_a).unwrap();
+        assert!(ann.handoff.view().keys.iter().any(|k| k.label == "Ops A key"));
+        assert!(!ann.handoff.view().keys.iter().any(|k| k.label == "Ops B key"));
+        let ann_ops_a = ann.handoff.lock().vault.find("Ops A key").unwrap();
+        assert_eq!(ann.handoff.lock().vault.secret(ann_ops_a).unwrap().expose(), b"synthetic-ops-a");
+
+        for d in [ben.data, ann.data, priya.data] { let _ = fs::remove_dir_all(d); }
+    }
+
+    #[test]
+    fn office_01_same_named_incoming_bundle_and_folder_team_isolated() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let (ben, ann, priya) = (app("Ben"), app("Ann"), app("Priya"));
+        let ben_from_ann = give_card(&ben, &ann);
+        let priya_from_ben = give_card(&priya, &ben);
+
+        // Ann sends Ben an incoming bundle named "Operations".
+        let ann_ops = ann.handoff.save_team(None, "Operations", &[ben_from_ann]).unwrap();
+        let incoming_id = hold(&ann, "Incoming bundle key", b"synthetic-incoming");
+        ann.handoff.send_kept_to_team(&ann_ops, &incoming_id).unwrap();
+        let bundle_file = send_out(&ann);
+        ben.handoff.open_path(&bundle_file).unwrap();
+        let _ = fs::remove_file(bundle_file);
+
+        // Ben also keeps a folder team named "Operations".
+        let shared = temp("ops-folder");
+        fs::create_dir_all(&shared).unwrap();
+        let folder_id = ben.handoff.make_folder_team("Operations", &shared).unwrap();
+        let invite_path = shared.join("invite.handoff");
+        priya.handoff.open_path(&invite_path).unwrap();
+        priya.handoff.join_team(Some(&shared)).unwrap();
+        let priya_ask = ben.handoff.view().folder_teams[0].asking[0].id.clone();
+        ben.handoff.add_to_team(&folder_id, &priya_ask).unwrap();
+        let folder_key = hold(&ben, "Folder key", b"synthetic-folder");
+        ben.handoff.share_with_folder_team(&folder_id, &folder_key).unwrap();
+
+        // Ben creates a local team named "Operations" with Priya and shares a local key.
+        let local_ops = ben.handoff.save_team(None, "Operations", &[priya_from_ben.clone()]).unwrap();
+        let local_key = hold(&ben, "Local ops key", b"synthetic-local");
+        ben.handoff.send_kept_to_team(&local_ops, &local_key).unwrap();
+        ben.handoff.close_safe();
+
+        let preview = ben.handoff.welcome_preview(&local_ops, &priya_from_ben).unwrap();
+        assert!(preview.blocked_legacy.is_empty(), "incoming bundle and folder team must never freeze local Welcome");
+        assert_eq!(preview.keys.iter().map(|k| k.label.as_str()).collect::<Vec<_>>(), ["Local ops key"]);
+        ben.handoff.welcome_reviewed(&local_ops, &priya_from_ben, &[local_key]).unwrap();
+        let (file, text) = offered();
+        let bytes = armor::decode(&text).unwrap();
+        let Object::Bundle(bundle) = keyhandoff_seal::parse_object(&bytes).unwrap() else { panic!("expected bundle") };
+        assert_eq!(bundle.parts().len(), 1, "Welcome bundle must contain only the single local team key");
+        priya.handoff.open_path(&file).unwrap();
+        let accepted = priya.handoff.view().accepted.unwrap();
+        assert_eq!(accepted.label, "Local ops key");
+        assert!(priya.handoff.view().keys.iter().any(|k| k.label == "Local ops key"));
+        assert!(!priya.handoff.view().keys.iter().any(|k| k.label == "Incoming bundle key"));
+        let priya_local = priya.handoff.lock().vault.find("Local ops key").unwrap();
+        assert_eq!(priya.handoff.lock().vault.secret(priya_local).unwrap().expose(), b"synthetic-local");
+
+        let _ = fs::remove_dir_all(shared);
+        for d in [ben.data, ann.data, priya.data] { let _ = fs::remove_dir_all(d); }
+    }
+
+    #[test]
+    fn office_01_removed_contact_and_pruned_empty_team() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let (ben, ann, priya) = (app("Ben"), app("Ann"), app("Priya"));
+        let ann_id = give_card(&ann, &ben);
+        let priya_id = give_card(&priya, &ben);
+
+        let ops = ben.handoff.save_team(None, "Operations", &[ann_id.clone(), priya_id.clone()]).unwrap();
+        let key_id = hold(&ben, "Shared key", b"synthetic-shared");
+        ben.handoff.send_kept_to_team(&ops, &key_id).unwrap();
+        ben.handoff.close_safe();
+
+        // Remove Priya from the team; Welcome must refuse her.
+        ben.handoff.save_team(Some(&ops), "Operations", &[ann_id.clone()]).unwrap();
+        assert!(ben.handoff.welcome_preview(&ops, &priya_id).is_err());
+        assert!(ben.handoff.welcome_reviewed(&ops, &priya_id, &[key_id.clone()]).is_err());
+
+        // Forget Ann (sole remaining member); team is pruned and its LocalTeam link cleaned up.
+        ben.handoff.forget_contact(&ann_id).unwrap();
+        assert!(ben.handoff.view().teams.is_empty());
+
+        let new_ops = ben.handoff.save_team(None, "Operations", &[priya_id.clone()]).unwrap();
+        assert_ne!(ops, new_ops);
+        assert_eq!(ben.handoff.view().teams[0].keys, 0);
+        assert!(ben.handoff.welcome(&new_ops, &priya_id).is_err());
+
+        for d in [ben.data, ann.data, priya.data] { let _ = fs::remove_dir_all(d); }
+    }
+
+    #[test]
+    fn office_01_deliberate_multi_team_sharing_and_single_team_delete() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let (ben, ann, priya) = (app("Ben"), app("Ann"), app("Priya"));
+        let ann_id = give_card(&ann, &ben);
+        let priya_id = give_card(&priya, &ben);
+
+        let ops = ben.handoff.save_team(None, "Operations", &[ann_id]).unwrap();
+        let plat = ben.handoff.save_team(None, "Platform", &[priya_id.clone()]).unwrap();
+        let key_id = hold(&ben, "Cross team key", b"synthetic-cross");
+        ben.handoff.send_kept_to_team(&ops, &key_id).unwrap();
+        ben.handoff.close_safe();
+        ben.handoff.send_kept_to_team(&plat, &key_id).unwrap();
+        ben.handoff.close_safe();
+
+        let view_key = ben.handoff.view().keys.into_iter().find(|k| k.id == key_id).unwrap();
+        assert_eq!(view_key.teams, vec!["Operations", "Platform"]);
+
+        // Deleting Operations must preserve the Platform binding.
+        ben.handoff.delete_team(&ops).unwrap();
+        let preview = ben.handoff.welcome_preview(&plat, &priya_id).unwrap();
+        assert_eq!(preview.keys.iter().map(|k| k.label.as_str()).collect::<Vec<_>>(), ["Cross team key"]);
+        ben.handoff.welcome_reviewed(&plat, &priya_id, &[key_id]).unwrap();
+        let (file, _) = offered();
+        priya.handoff.open_path(&file).unwrap();
+        assert!(priya.handoff.view().keys.iter().any(|k| k.label == "Cross team key"));
+        let priya_cross = priya.handoff.lock().vault.find("Cross team key").unwrap();
+        assert_eq!(priya.handoff.lock().vault.secret(priya_cross).unwrap().expose(), b"synthetic-cross");
+
+        for d in [ben.data, ann.data, priya.data] { let _ = fs::remove_dir_all(d); }
+    }
+
+    #[test]
+    fn office_01_legacy_upgrade_freezes_welcome_until_resolved_and_persists_restart() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let mut raw_key = [0u8; 32];
+        OsRng.fill_bytes(&mut raw_key);
+        let (ben, priya) = (app_with_key("Ben", raw_key), app("Priya"));
+        let priya_id = give_card(&priya, &ben);
+        let ops = ben.handoff.save_team(None, "Operations", &[priya_id.clone()]).unwrap();
+
+        // Simulate two pre-OFFICE-01 name-only keys (team: Some("Operations"), team_links: [], team_source: None).
+        let legacy_keep = hold(&ben, "Legacy keep", b"synthetic-legacy-keep");
+        let legacy_relink = hold(&ben, "Legacy relink", b"synthetic-legacy-relink");
+        {
+            let mut core = ben.handoff.lock();
+            let raw = core.vault.to_bytes();
+            let mut json: serde_json::Value = serde_json::from_slice(&raw[32..]).unwrap();
+            for item in json["items"].as_array_mut().unwrap() {
+                item["team"] = serde_json::Value::String("Operations".into());
+                item.as_object_mut().unwrap().remove("team_links");
+                item.as_object_mut().unwrap().remove("team_source");
+            }
+            let mut upgraded = raw[..32].to_vec();
+            serde_json::to_writer(&mut upgraded, &json).unwrap();
+            core.vault = Vault::from_bytes(&upgraded).unwrap();
+            core.store.save_vault(&core.vault).unwrap();
+        }
+
+        // Reopen from disk to prove legacy upgrade path works across restart.
+        let reopened = reopen_app(&ben, raw_key);
+        let preview = reopened.welcome_preview(&ops, &priya_id).unwrap();
+        assert_eq!(preview.blocked_legacy.len(), 2);
+        assert!(preview.keys.is_empty());
+        assert!(reopened.welcome(&ops, &priya_id).is_err());
+        assert!(reopened.welcome_reviewed(&ops, &priya_id, &[]).is_err());
+
+        // Keep one unlinked (without deleting it) and explicitly relink the other.
+        reopened.resolve_legacy_team_key(&legacy_keep, None).unwrap();
+        assert!(reopened.welcome(&ops, &priya_id).is_err(), "still frozen while one legacy key remains");
+        reopened.resolve_legacy_team_key(&legacy_relink, Some(&ops)).unwrap();
+
+        // Reopen again and verify both decisions persisted cleanly.
+        let reopened2 = reopen_app(&ben, raw_key);
+        let view_keys = reopened2.view().keys;
+        assert!(view_keys.iter().any(|k| k.id == legacy_keep && k.legacy_team.is_none() && k.teams.is_empty()));
+        assert!(view_keys.iter().any(|k| k.id == legacy_relink && k.legacy_team.is_none() && k.teams == vec!["Operations"]));
+        let keep_id = parse_id(&legacy_keep).unwrap();
+        assert_eq!(reopened2.lock().vault.secret(keep_id).unwrap().expose(), b"synthetic-legacy-keep");
+
+        let preview2 = reopened2.welcome_preview(&ops, &priya_id).unwrap();
+        assert!(preview2.blocked_legacy.is_empty());
+        assert_eq!(preview2.keys.iter().map(|k| k.label.as_str()).collect::<Vec<_>>(), ["Legacy relink"]);
+        reopened2.welcome_reviewed(&ops, &priya_id, &[legacy_relink]).unwrap();
+
+        let (file, _) = offered();
+        priya.handoff.open_path(&file).unwrap();
+        assert!(priya.handoff.view().keys.iter().any(|k| k.label == "Legacy relink"));
+        assert!(!priya.handoff.view().keys.iter().any(|k| k.label == "Legacy keep"));
+        let priya_relink = priya.handoff.lock().vault.find("Legacy relink").unwrap();
+        assert_eq!(priya.handoff.lock().vault.secret(priya_relink).unwrap().expose(), b"synthetic-legacy-relink");
+
+        for d in [ben.data, priya.data] { let _ = fs::remove_dir_all(d); }
+    }
+
+    #[test]
+    fn office_01_welcome_reviewed_rejects_stale_key_set() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let (ben, priya) = (app("Ben"), app("Priya"));
+        let priya_id = give_card(&priya, &ben);
+        let ops = ben.handoff.save_team(None, "Operations", &[priya_id.clone()]).unwrap();
+        let k1 = hold(&ben, "Key 1", b"synthetic-k1");
+        ben.handoff.send_kept_to_team(&ops, &k1).unwrap();
+        ben.handoff.close_safe();
+
+        let preview = ben.handoff.welcome_preview(&ops, &priya_id).unwrap();
+        let reviewed_ids: Vec<String> = preview.keys.into_iter().map(|k| k.id).collect();
+
+        // Add a second key after preview; sealing with the stale reviewed list must fail.
+        let k2 = hold(&ben, "Key 2", b"synthetic-k2");
+        ben.handoff.send_kept_to_team(&ops, &k2).unwrap();
+        ben.handoff.close_safe();
+
+        assert!(ben.handoff.welcome_reviewed(&ops, &priya_id, &reviewed_ids).is_err());
+
+        for d in [ben.data, priya.data] { let _ = fs::remove_dir_all(d); }
     }
 
     #[test]
