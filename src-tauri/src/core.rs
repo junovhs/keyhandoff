@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::os::{self, Captured, Clip, Peer};
 use crate::folder::{self, FolderObservation};
 use crate::nearby::{self, Nearby, OnObject};
-use crate::store::{Alert, Approval, Overnight, Contact, FolderTeam, KeeperAuthority, Role, RunRecord, Settings, Store, Team, Tripwire};
+use crate::store::{Alert, Approval, CommitError, Overnight, Contact, FolderTeam, KeeperAuthority, Role, RunRecord, Settings, Store, Team, Tripwire};
 use rand_core::{OsRng, RngCore};
 use crate::vault::{Item, Keep, TeamLink, TeamLinkKind, Vault};
 use zeroize::Zeroizing;
@@ -599,6 +599,7 @@ pub struct AlertView {
 
 impl Handoff {
     pub fn open(store: Store, settings: Settings, outbox: PathBuf, clipboard: Clipboard, notify: Box<dyn Fn() + Send + Sync>) -> Result<Arc<Self>, String> {
+        store.recover_receipt_commit()?;
         let identity = store.identity()?;
         let keyring = store.keyring()?;
         let vault = store.vault()?;
@@ -2346,31 +2347,53 @@ impl Core {
         self.replacing = None;
     }
 
-    /// Open a sealed key: the one-time key is destroyed and saved first
-    /// (sealing-adr.md), then the key goes into the vault with the sticky
-    /// keep-time. The sheet that follows lets the receiver change it.
+    /// Open a sealed key: stage the secret, replay marker and removal of the
+    /// one-time key together, and commit them through the receipt WAL before
+    /// acknowledging success. On an aborted commit, memory stays unchanged so
+    /// the handoff remains retryable. On an incomplete commit whose WAL stays
+    /// on disk, memory advances to match recovery while still returning `Err`.
     fn accept(&mut self, sealed: &keyhandoff_seal::Sealed) -> Result<(), String> {
         let request_id = sealed.request_id();
-        let opened = match self.keyring.open(sealed, now()) {
+        if self.vault.was_opened(request_id) {
+            return Err(ALREADY_ACCEPTED.into());
+        }
+        let t = now();
+        let opened = match self.keyring.peek_open(sealed, t) {
             Ok(opened) => opened,
-            Err(keyhandoff_seal::Error::UnknownRequest) if self.vault.was_opened(request_id) => {
-                return Err(ALREADY_ACCEPTED.into());
+            Err(keyhandoff_seal::Error::Expired) => {
+                // Persist expired-entry removal on a clone before mutating memory.
+                let mut next_keyring = self.keyring.clone();
+                if next_keyring.destroy(request_id) {
+                    self.store.save_keyring(&next_keyring)?;
+                    self.keyring = next_keyring;
+                }
+                return Err(keyhandoff_seal::Error::Expired.to_string());
             }
-            Err(e) => {
-                // An expired entry was destroyed by the attempt.
-                self.store.save_keyring(&self.keyring)?;
-                return Err(e.to_string());
-            }
+            Err(e) => return Err(e.to_string()),
         };
-        self.store.save_keyring(&self.keyring)?;
+        let mut next_vault = self.vault.clone();
+        let mut next_keyring = self.keyring.clone();
         let from = Some(opened.payload.note.clone()).filter(|n| !n.is_empty());
         let keep = self.settings.keep;
-        let id = self.vault.add(&opened.payload.label, from, Some(opened.sender.fingerprint()), &opened.payload.secret, keep, now());
-        self.vault.mark_opened(request_id);
-        self.store.save_vault(&self.vault)?;
-        self.accepted = Some(id);
-        self.asked = None;
-        Ok(())
+        let id = next_vault.add(&opened.payload.label, from, Some(opened.sender.fingerprint()), &opened.payload.secret, keep, t);
+        next_vault.mark_opened(request_id);
+        next_keyring.destroy(request_id);
+        match self.store.commit_receipt(&next_vault.to_bytes(), &next_keyring.to_bytes()) {
+            Ok(()) => {
+                self.vault = next_vault;
+                self.keyring = next_keyring;
+                self.accepted = Some(id);
+                self.asked = None;
+                Ok(())
+            }
+            Err(CommitError::Aborted(e)) => Err(e),
+            Err(CommitError::CommittedIncomplete(e)) => {
+                self.vault = next_vault;
+                self.keyring = next_keyring;
+                self.accepted = None;
+                Err(e)
+            }
+        }
     }
 
     fn invite(&mut self, invite: Invite, folder: Option<PathBuf>) -> Result<(), String> {
@@ -2832,40 +2855,71 @@ impl Core {
     }
 
     /// Open a bundle: keep every key in it sealed to this computer, filed under
-    /// its team. Parts sealed to other members are skipped.
+    /// its team as unverified incoming display text. Parts sealed to other
+    /// members are skipped, duplicate request IDs within the bundle are ignored,
+    /// and all matching parts commit together through the receipt WAL.
     fn accept_bundle(&mut self, bundle: &Bundle) -> Result<(), String> {
         let t = now();
+        let mut next_vault = self.vault.clone();
+        let mut next_keyring = self.keyring.clone();
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut expired_removed = false;
         let mut kept = Vec::new();
         let mut seen_before = false;
         let mut from = None;
         for part in bundle.parts() {
-            let opened = match self.keyring.open(part, t) {
+            let req_id = part.request_id();
+            if !seen_ids.insert(req_id) {
+                continue;
+            }
+            if self.vault.was_opened(req_id) {
+                seen_before = true;
+                continue;
+            }
+            let opened = match next_keyring.peek_open(part, t) {
                 Ok(opened) => opened,
-                Err(_) => {
-                    seen_before |= self.vault.was_opened(part.request_id());
+                Err(keyhandoff_seal::Error::Expired) => {
+                    expired_removed |= next_keyring.destroy(req_id);
                     continue;
                 }
+                Err(_) => continue,
             };
             from = Some(opened.payload.note.clone()).filter(|n| !n.is_empty());
-            let id = self.vault.add(&opened.payload.label, from.clone(), Some(opened.sender.fingerprint()), &opened.payload.secret, self.settings.keep, t);
-            self.vault.set_incoming_team(id, bundle.team());
-            self.vault.mark_opened(part.request_id());
+            let id = next_vault.add(&opened.payload.label, from.clone(), Some(opened.sender.fingerprint()), &opened.payload.secret, self.settings.keep, t);
+            next_vault.set_incoming_team(id, bundle.team());
+            next_vault.mark_opened(req_id);
+            next_keyring.destroy(req_id);
             kept.push(id);
         }
-        self.store.save_keyring(&self.keyring)?;
         if kept.is_empty() {
+            if expired_removed {
+                self.store.save_keyring(&next_keyring)?;
+                self.keyring = next_keyring;
+            }
             return Err(if seen_before { ALREADY_ACCEPTED.into() } else { "Nothing in this file is for this computer.".into() });
         }
-        self.store.save_vault(&self.vault)?;
-        self.asked = None;
-        if kept.len() == 1 {
-            self.accepted = kept.pop();
-        } else {
-            self.accepted = None;
-            let from = from.map(|f| format!(" from {f}")).unwrap_or_default();
-            self.notice = Some(format!("{} {} keys{from} are in your keys.", kept.len(), bundle.team()));
+        match self.store.commit_receipt(&next_vault.to_bytes(), &next_keyring.to_bytes()) {
+            Ok(()) => {
+                self.vault = next_vault;
+                self.keyring = next_keyring;
+                self.asked = None;
+                if kept.len() == 1 {
+                    self.accepted = kept.pop();
+                } else {
+                    self.accepted = None;
+                    let from = from.map(|f| format!(" from {f}")).unwrap_or_default();
+                    self.notice = Some(format!("{} {} keys{from} are in your keys.", kept.len(), bundle.team()));
+                }
+                Ok(())
+            }
+            Err(CommitError::Aborted(e)) => Err(e),
+            Err(CommitError::CommittedIncomplete(e)) => {
+                self.vault = next_vault;
+                self.keyring = next_keyring;
+                self.accepted = None;
+                Err(e)
+            }
         }
-        Ok(())
     }
 
     /// Open someone's card: they become a contact (replacing an older card of
@@ -3161,6 +3215,7 @@ impl Core {
 
     /// Delete kept keys and one-time keys that ran out.
     fn tick(&mut self) -> Result<(), String> {
+        self.store.recover_receipt_commit()?;
         if self.pairing.as_ref().is_some_and(|p| now_ms() >= p.ends_at) {
             self.stop_pairing();
         }
@@ -3959,6 +4014,312 @@ mod tests {
         assert!(ben.handoff.welcome_reviewed(&ops, &priya_id, &reviewed_ids).is_err());
 
         for d in [ben.data, priya.data] { let _ = fs::remove_dir_all(d); }
+    }
+
+    #[test]
+    fn office_03_failed_vault_write_keeps_retryable_handoff() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let raw_key = [11u8; 32];
+        let (ann, ben) = (app_with_key("Ann", raw_key), app("Ben"));
+        let contact = give_card(&ann, &ben);
+        let id = hold(&ben, "Example", b"synthetic-example");
+        ben.handoff.send_kept(&contact, &id).unwrap();
+        let file = send_out(&ben);
+
+        // Portable obstacle reproducing the original defect on Windows/Linux/macOS.
+        let obstacle = ann.data.join("vault.tmp");
+        fs::create_dir(&obstacle).unwrap();
+        assert!(ann.handoff.open_path(&file).is_err());
+        fs::remove_dir(&obstacle).unwrap();
+        assert!(!ann.data.join("receipt-commit.bin").exists(), "rollback removed WAL");
+
+        {
+            let mut core = ann.handoff.lock();
+            core.keyring = core.store.keyring().unwrap();
+            core.vault = core.store.vault().unwrap();
+            assert_eq!(core.keyring.len(), CARD_LOCKS);
+            assert!(core.vault.find("Example").is_none());
+        }
+
+        // Reopen from disk and retry: must succeed with exactly 1 item and original value.
+        let reopened = reopen_app(&ann, raw_key);
+        reopened.open_path(&file).unwrap();
+        assert_eq!(reopened.view().keys.len(), 1);
+        let item_id = reopened.lock().vault.find("Example").unwrap();
+        assert_eq!(reopened.lock().vault.secret(item_id).unwrap().expose(), b"synthetic-example");
+        assert_eq!(reopened.lock().keyring.len(), CARD_LOCKS - 1);
+        assert!(!ann.data.join("receipt-commit.bin").exists());
+
+        // Second open is refused as already accepted without duplicating.
+        assert_eq!(reopened.open_path(&file).unwrap_err(), ALREADY_ACCEPTED);
+        assert_eq!(reopened.view().keys.len(), 1);
+
+        let _ = fs::remove_file(file);
+        for d in [ann.data, ben.data] { let _ = fs::remove_dir_all(d); }
+    }
+
+    #[test]
+    fn office_03_phase1_wal_write_failure_aborts_cleanly() {
+        use crate::store::FaultOp;
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let raw_key = [12u8; 32];
+        let (ann, ben) = (app_with_key("Ann", raw_key), app("Ben"));
+        let contact = give_card(&ann, &ben);
+        let id = hold(&ben, "LowSpace", b"synthetic-low-space");
+        ben.handoff.send_kept(&contact, &id).unwrap();
+        let file = send_out(&ben);
+
+        // Simulate ENOSPC / denied write on receipt-commit.bin.
+        ann.handoff.lock().store.set_fault(Arc::new(|op, name| {
+            (op == FaultOp::Write && name == "receipt-commit.bin").then(|| "No space left on device".into())
+        }));
+        assert!(ann.handoff.open_path(&file).is_err());
+        ann.handoff.lock().store.clear_fault();
+
+        assert!(!ann.data.join("receipt-commit.bin").exists());
+        assert_eq!(ann.handoff.lock().keyring.len(), CARD_LOCKS);
+        assert!(ann.handoff.lock().vault.find("LowSpace").is_none());
+
+        // Reopen and retry succeeds once with original bytes.
+        let reopened = reopen_app(&ann, raw_key);
+        reopened.open_path(&file).unwrap();
+        assert_eq!(reopened.view().keys.len(), 1);
+        let item_id = reopened.lock().vault.find("LowSpace").unwrap();
+        assert_eq!(reopened.lock().vault.secret(item_id).unwrap().expose(), b"synthetic-low-space");
+        assert_eq!(reopened.lock().keyring.len(), CARD_LOCKS - 1);
+
+        let _ = fs::remove_file(file);
+        for d in [ann.data, ben.data] { let _ = fs::remove_dir_all(d); }
+    }
+
+    #[test]
+    fn office_03_phase2_fail_with_rollback_remove_fail_replays_on_reopen() {
+        use crate::store::FaultOp;
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let raw_key = [13u8; 32];
+        let (ann, ben) = (app_with_key("Ann", raw_key), app("Ben"));
+        let contact = give_card(&ann, &ben);
+        let id = hold(&ben, "Phase2RollbackFail", b"synthetic-phase2");
+        ben.handoff.send_kept(&contact, &id).unwrap();
+        let file = send_out(&ben);
+
+        // Both vault.bin write and rollback WAL remove fail -> CommittedIncomplete.
+        ann.handoff.lock().store.set_fault(Arc::new(|op, name| {
+            if op == FaultOp::Write && name == "vault.bin" {
+                Some("injected vault write failure".into())
+            } else if op == FaultOp::Remove && name == "receipt-commit.bin" {
+                Some("injected WAL remove failure".into())
+            } else {
+                None
+            }
+        }));
+        assert!(ann.handoff.open_path(&file).is_err());
+        assert!(ann.data.join("receipt-commit.bin").exists(), "WAL stays on disk for replay");
+        assert!(ann.handoff.lock().accepted.is_none(), "no accepted UI confirmation on incomplete commit");
+        // Immediate in-memory retry must hit ALREADY_ACCEPTED with zero duplication.
+        assert_eq!(ann.handoff.open_path(&file).unwrap_err(), ALREADY_ACCEPTED);
+        assert_eq!(ann.handoff.view().keys.len(), 1);
+        ann.handoff.lock().store.clear_fault();
+
+        // Reopen replays WAL forward: 1 durable item, original secret, lock consumed, WAL deleted.
+        let reopened = reopen_app(&ann, raw_key);
+        assert!(!ann.data.join("receipt-commit.bin").exists());
+        assert_eq!(reopened.view().keys.len(), 1);
+        let item_id = reopened.lock().vault.find("Phase2RollbackFail").unwrap();
+        assert_eq!(reopened.lock().vault.secret(item_id).unwrap().expose(), b"synthetic-phase2");
+        assert_eq!(reopened.lock().keyring.len(), CARD_LOCKS - 1);
+        assert_eq!(reopened.open_path(&file).unwrap_err(), ALREADY_ACCEPTED);
+
+        let _ = fs::remove_file(file);
+        for d in [ann.data, ben.data] { let _ = fs::remove_dir_all(d); }
+    }
+
+    #[test]
+    fn office_03_phase3_pending_write_failure_is_durable_and_no_duplication() {
+        use crate::store::FaultOp;
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let raw_key = [14u8; 32];
+        let (ann, ben) = (app_with_key("Ann", raw_key), app("Ben"));
+        let contact = give_card(&ann, &ben);
+        let id = hold(&ben, "Phase3PendingFail", b"synthetic-phase3");
+        ben.handoff.send_kept(&contact, &id).unwrap();
+        let file = send_out(&ben);
+
+        ann.handoff.lock().store.set_fault(Arc::new(|op, name| {
+            (op == FaultOp::Write && name == "pending.bin").then(|| "injected pending write failure".into())
+        }));
+        assert!(ann.handoff.open_path(&file).is_err());
+        assert!(ann.data.join("receipt-commit.bin").exists());
+        assert!(ann.handoff.lock().accepted.is_none());
+        // In-memory retry sees the replay marker and refuses duplication.
+        assert_eq!(ann.handoff.open_path(&file).unwrap_err(), ALREADY_ACCEPTED);
+        assert_eq!(ann.handoff.view().keys.len(), 1);
+        ann.handoff.lock().store.clear_fault();
+
+        let reopened = reopen_app(&ann, raw_key);
+        assert!(!ann.data.join("receipt-commit.bin").exists());
+        assert_eq!(reopened.view().keys.len(), 1);
+        let item_id = reopened.lock().vault.find("Phase3PendingFail").unwrap();
+        assert_eq!(reopened.lock().vault.secret(item_id).unwrap().expose(), b"synthetic-phase3");
+        assert_eq!(reopened.lock().keyring.len(), CARD_LOCKS - 1);
+        assert_eq!(reopened.open_path(&file).unwrap_err(), ALREADY_ACCEPTED);
+
+        let _ = fs::remove_file(file);
+        for d in [ann.data, ben.data] { let _ = fs::remove_dir_all(d); }
+    }
+
+    #[test]
+    fn office_03_phase4_wal_cleanup_failure_cleans_on_reopen() {
+        use crate::store::FaultOp;
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let raw_key = [15u8; 32];
+        let (ann, ben) = (app_with_key("Ann", raw_key), app("Ben"));
+        let contact = give_card(&ann, &ben);
+        let id = hold(&ben, "Phase4CleanupFail", b"synthetic-phase4");
+        ben.handoff.send_kept(&contact, &id).unwrap();
+        let file = send_out(&ben);
+
+        ann.handoff.lock().store.set_fault(Arc::new(|op, name| {
+            (op == FaultOp::Remove && name == "receipt-commit.bin").then(|| "injected cleanup failure".into())
+        }));
+        assert!(ann.handoff.open_path(&file).is_err());
+        assert!(ann.data.join("receipt-commit.bin").exists());
+        assert!(ann.handoff.lock().accepted.is_none());
+        assert_eq!(ann.handoff.open_path(&file).unwrap_err(), ALREADY_ACCEPTED);
+        ann.handoff.lock().store.clear_fault();
+
+        let reopened = reopen_app(&ann, raw_key);
+        assert!(!ann.data.join("receipt-commit.bin").exists());
+        assert_eq!(reopened.view().keys.len(), 1);
+        let item_id = reopened.lock().vault.find("Phase4CleanupFail").unwrap();
+        assert_eq!(reopened.lock().vault.secret(item_id).unwrap().expose(), b"synthetic-phase4");
+        assert_eq!(reopened.lock().keyring.len(), CARD_LOCKS - 1);
+
+        let _ = fs::remove_file(file);
+        for d in [ann.data, ben.data] { let _ = fs::remove_dir_all(d); }
+    }
+
+    #[test]
+    fn office_03_corrupt_wal_fails_closed_on_open_and_backup() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let raw_key = [16u8; 32];
+        let ann = app_with_key("Ann", raw_key);
+        fs::write(ann.data.join("receipt-commit.bin"), b"corrupt-wal-bytes").unwrap();
+
+        let store = Store::in_dir(&ann.data, MasterKey(Zeroizing::new(raw_key)));
+        assert!(store.backup().is_err(), "backup must refuse unrecoverable WAL");
+        let settings = ann.handoff.lock().settings.clone();
+        assert!(Handoff::open(store, settings, ann.outbox.clone(), fake(), Box::new(|| {})).is_err());
+
+        let _ = fs::remove_dir_all(ann.data);
+    }
+
+    #[test]
+    fn office_03_bundle_receipt_is_atomic_and_deduplicates_parts() {
+        use crate::store::FaultOp;
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let raw_key = [17u8; 32];
+        let (ann, ben) = (app_with_key("Ann", raw_key), app("Ben"));
+        let ann_id = give_card(&ann, &ben);
+        let ops = ben.handoff.save_team(None, "Operations", &[ann_id.clone()]).unwrap();
+        let k1 = hold(&ben, "Bundle One", b"synthetic-bundle-1");
+        let k2 = hold(&ben, "Bundle Two", b"synthetic-bundle-2");
+        ben.handoff.send_kept_to_team(&ops, &k1).unwrap();
+        ben.handoff.close_safe();
+        ben.handoff.send_kept_to_team(&ops, &k2).unwrap();
+        ben.handoff.close_safe();
+
+        ben.handoff.welcome(&ops, &ann_id).unwrap();
+        let (_bundle_file, bundle_text) = offered();
+        let raw_bundle = armor::decode(&bundle_text).unwrap();
+        let parsed = match keyhandoff_seal::parse_object(&raw_bundle).unwrap() {
+            Object::Bundle(b) => b,
+            _ => panic!("expected bundle"),
+        };
+        assert_eq!(parsed.parts().len(), 2);
+
+        // Duplicate the first part inside the bundle: receipt must deduplicate by request_id.
+        let mut dup_parts = parsed.parts().to_vec();
+        dup_parts.push(parsed.parts()[0].clone());
+        let dup_bundle = Bundle::new(parsed.team(), &dup_parts).unwrap();
+        let dup_file = temp("dup-bundle.handoff");
+        fs::write(&dup_file, armor::bundle_text(&dup_bundle, "Duplicate test").unwrap()).unwrap();
+
+        // Phase 1 failure aborts the whole bundle atomically.
+        ann.handoff.lock().store.set_fault(Arc::new(|op, name| {
+            (op == FaultOp::Write && name == "receipt-commit.bin").then(|| "ENOSPC".into())
+        }));
+        assert!(ann.handoff.open_path(&dup_file).is_err());
+        assert!(ann.handoff.view().keys.is_empty());
+        assert_eq!(ann.handoff.lock().keyring.len(), CARD_LOCKS);
+        ann.handoff.lock().store.clear_fault();
+
+        // Phase 3 failure keeps WAL and replays both keys cleanly on reopen.
+        ann.handoff.lock().store.set_fault(Arc::new(|op, name| {
+            (op == FaultOp::Write && name == "pending.bin").then(|| "injected pending failure".into())
+        }));
+        assert!(ann.handoff.open_path(&dup_file).is_err());
+        assert_eq!(ann.handoff.open_path(&dup_file).unwrap_err(), ALREADY_ACCEPTED);
+        assert_eq!(ann.handoff.view().keys.len(), 2, "duplicate request_id in bundle must not create a 3rd key");
+        ann.handoff.lock().store.clear_fault();
+
+        let reopened = reopen_app(&ann, raw_key);
+        assert!(!ann.data.join("receipt-commit.bin").exists());
+        assert_eq!(reopened.view().keys.len(), 2);
+        let id1 = reopened.lock().vault.find("Bundle One").unwrap();
+        let id2 = reopened.lock().vault.find("Bundle Two").unwrap();
+        assert_eq!(reopened.lock().vault.secret(id1).unwrap().expose(), b"synthetic-bundle-1");
+        assert_eq!(reopened.lock().vault.secret(id2).unwrap().expose(), b"synthetic-bundle-2");
+        assert_eq!(reopened.lock().keyring.len(), CARD_LOCKS - 2);
+        // OFFICE-01 incoming bundle metadata preserved.
+        assert!(reopened.lock().vault.items().iter().all(|i| i.team.as_deref() == Some("Operations") && i.team_links.is_empty()));
+
+        let _ = fs::remove_file(dup_file);
+        for d in [ann.data, ben.data] { let _ = fs::remove_dir_all(d); }
+    }
+
+    #[test]
+    fn office_03_nearby_receipt_acks_only_durable_success_and_handles_duplicate() {
+        use crate::store::FaultOp;
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let raw_key = [18u8; 32];
+        let (ann, ben) = (app_with_key("Ann", raw_key), app("Ben"));
+        let contact = give_card(&ann, &ben);
+        let _ = give_card(&ben, &ann);
+        let id = hold(&ben, "NearbyKey", b"synthetic-nearby-secret");
+        ben.handoff.send_kept(&contact, &id).unwrap();
+        let file = send_out(&ben);
+        let object = armor::decode(&fs::read_to_string(&file).unwrap()).unwrap();
+
+        // Phase 1 failure: receive_nearby returns Err (nearby.rs replies [1], not [0] ACK).
+        ann.handoff.lock().store.set_fault(Arc::new(|op, name| {
+            (op == FaultOp::Write && name == "receipt-commit.bin").then(|| "disk full".into())
+        }));
+        assert!(ann.handoff.receive_nearby(&object).is_err());
+        assert!(ann.handoff.view().keys.is_empty());
+        ann.handoff.lock().store.clear_fault();
+
+        // Phase 3 failure: receive_nearby returns Err (no [0] ACK), WAL replays on reopen.
+        ann.handoff.lock().store.set_fault(Arc::new(|op, name| {
+            (op == FaultOp::Write && name == "pending.bin").then(|| "pending failed".into())
+        }));
+        assert!(ann.handoff.receive_nearby(&object).is_err());
+        // Duplicate delivery while sender thinks it failed returns ALREADY_ACCEPTED with 1 item.
+        assert_eq!(ann.handoff.receive_nearby(&object).unwrap_err(), ALREADY_ACCEPTED);
+        ann.handoff.lock().store.clear_fault();
+
+        let reopened = reopen_app(&ann, raw_key);
+        assert!(!ann.data.join("receipt-commit.bin").exists());
+        assert_eq!(reopened.view().keys.len(), 1);
+        let item_id = reopened.lock().vault.find("NearbyKey").unwrap();
+        assert_eq!(reopened.lock().vault.secret(item_id).unwrap().expose(), b"synthetic-nearby-secret");
+        assert_eq!(reopened.lock().keyring.len(), CARD_LOCKS - 1);
+        // Lost-ACK retry after durable success returns ALREADY_ACCEPTED with 1 item intact.
+        assert_eq!(reopened.receive_nearby(&object).unwrap_err(), ALREADY_ACCEPTED);
+        assert_eq!(reopened.view().keys.len(), 1);
+
+        let _ = fs::remove_file(file);
+        for d in [ann.data, ben.data] { let _ = fs::remove_dir_all(d); }
     }
 
     #[test]

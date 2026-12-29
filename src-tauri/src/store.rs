@@ -22,10 +22,14 @@ use crate::tpm;
 use crate::vault::{Keep, Vault};
 
 const MAGIC: &[u8; 4] = b"HOFP";
+const WAL_MAGIC: &[u8; 4] = b"HOFW";
 const VERSION: u8 = 0;
 const IDENTITY: &str = "identity.bin";
 const PENDING: &str = "pending.bin";
 const VAULT: &str = "vault.bin";
+// Local-only recovery record for atomic receipt commits. Strictly excluded
+// from BACKED_UP because it holds pending one-time private keys.
+const RECEIPT_COMMIT: &str = "receipt-commit.bin";
 const APPROVALS: &str = "approvals.bin";
 // Device-local consent, deliberately excluded from BACKED_UP. The normal
 // unlocked store seals it. No job key or alternate unlock method lives here.
@@ -216,10 +220,34 @@ pub enum Role {
     },
 }
 
+/// Outcome of [`Store::commit_receipt`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommitError {
+    /// Neither `vault.bin` nor `pending.bin` committed, and no recovery record
+    /// remains on disk. Callers leave in-memory state unchanged so the handoff
+    /// stays unopened and retryable.
+    Aborted(String),
+    /// The recovery record remains on disk (or could not be removed) and will
+    /// replay forward. Callers MUST advance in-memory `vault`/`keyring` to the
+    /// staged state while still returning `Err` (no acknowledgement).
+    CommittedIncomplete(String),
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FaultOp {
+    Write,
+    Remove,
+}
+
+#[cfg(test)]
+pub(crate) type FaultHook = std::sync::Arc<dyn Fn(FaultOp, &str) -> Option<String> + Send + Sync>;
 pub struct Store {
     dir: PathBuf,
     profile: String,
     key: MasterKey,
+    #[cfg(test)]
+    fault: std::sync::Mutex<Option<FaultHook>>,
 }
 
 /// A profile name: 1-32 of `a-z 0-9 - _`.
@@ -402,7 +430,13 @@ impl Locked {
     fn opened(&self, key: MasterKey) -> Result<(Store, Settings), String> {
         let mut settings = self.settings.clone();
         settings.protection = Some(PASSPHRASE.to_string());
-        let store = Store { dir: self.dir.clone(), profile: self.profile.clone(), key };
+        let store = Store {
+            dir: self.dir.clone(),
+            profile: self.profile.clone(),
+            key,
+            #[cfg(test)]
+            fault: std::sync::Mutex::new(None),
+        };
         store.save_settings(&settings)?;
         Ok((store, settings))
     }
@@ -417,7 +451,17 @@ fn fresh_key() -> MasterKey {
 impl Store {
     #[cfg(test)]
     pub fn in_dir(dir: &Path, key: MasterKey) -> Self {
-        Self { dir: dir.to_path_buf(), profile: "test".into(), key }
+        Self { dir: dir.to_path_buf(), profile: "test".into(), key, fault: std::sync::Mutex::new(None) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fault(&self, hook: FaultHook) {
+        *self.fault.lock().unwrap_or_else(|p| p.into_inner()) = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_fault(&self) {
+        *self.fault.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     /// Turn "Remember on this computer" on (keep a copy of the master key
@@ -451,6 +495,7 @@ impl Store {
     /// A backup of this profile (ADR 0004). It opens only with the recovery
     /// code, which can't be guessed, so it can be kept anywhere.
     pub fn backup(&self) -> Result<Vec<u8>, String> {
+        self.recover_receipt_commit()?;
         let mut entries: Vec<(&str, Vec<u8>)> = vec![(slots::FILE, Slots::recovery_only(&self.dir)?)];
         for name in BACKED_UP {
             match fs::read(self.dir.join(name)) {
@@ -501,7 +546,50 @@ impl Store {
         Ok(identity)
     }
 
+    /// Replay an unfinished receipt commit forward, if one exists on disk.
+    /// Idempotent: validates both staged payloads before writing `vault.bin`,
+    /// then `pending.bin`, and finally removes `receipt-commit.bin`.
+    pub fn recover_receipt_commit(&self) -> Result<(), String> {
+        let Some(wal) = self.read(RECEIPT_COMMIT)? else { return Ok(()) };
+        let (vault_bytes, keyring_bytes) = decode_receipt_wal(&wal)?;
+        Vault::from_bytes(&vault_bytes)?;
+        Keyring::from_bytes(&keyring_bytes).map_err(|_| "The pending requests file is damaged.".to_string())?;
+        self.write(VAULT, &vault_bytes)?;
+        self.write(PENDING, &keyring_bytes)?;
+        self.remove(RECEIPT_COMMIT)?;
+        Ok(())
+    }
+
+    /// Commit staged `vault.bin` and `pending.bin` bytes as one recoverable
+    /// operation using the local-only encrypted WAL `receipt-commit.bin`.
+    pub fn commit_receipt(&self, vault_bytes: &[u8], keyring_bytes: &[u8]) -> Result<(), CommitError> {
+        self.recover_receipt_commit().map_err(CommitError::Aborted)?;
+        let wal = encode_receipt_wal(vault_bytes, keyring_bytes).map_err(CommitError::Aborted)?;
+        // Phase 1: commit point. If this fails, nothing on disk changed.
+        self.write(RECEIPT_COMMIT, &wal).map_err(CommitError::Aborted)?;
+        // Phase 2: write vault. On failure, attempt to roll back the WAL.
+        if let Err(e) = self.write(VAULT, vault_bytes) {
+            return match self.remove(RECEIPT_COMMIT) {
+                Ok(()) => Err(CommitError::Aborted(e)),
+                Err(rm_err) => Err(CommitError::CommittedIncomplete(format!(
+                    "{e} (and receipt recovery record could not be removed: {rm_err})"
+                ))),
+            };
+        }
+        // Phase 3: consume the opening key in pending.bin. Keep the WAL on
+        // disk so recovery replays forward rather than rolling back vault.bin.
+        if let Err(e) = self.write(PENDING, keyring_bytes) {
+            return Err(CommitError::CommittedIncomplete(e));
+        }
+        // Phase 4: remove the WAL once both target files are durable.
+        if let Err(e) = self.remove(RECEIPT_COMMIT) {
+            return Err(CommitError::CommittedIncomplete(e));
+        }
+        Ok(())
+    }
+
     pub fn keyring(&self) -> Result<Keyring, String> {
+        self.recover_receipt_commit()?;
         match self.read(PENDING)? {
             Some(bytes) => Keyring::from_bytes(&bytes).map_err(|_| "The pending requests file is damaged.".to_string()),
             None => Ok(Keyring::new()),
@@ -509,10 +597,12 @@ impl Store {
     }
 
     pub fn save_keyring(&self, keyring: &Keyring) -> Result<(), String> {
+        self.recover_receipt_commit()?;
         self.write(PENDING, &keyring.to_bytes())
     }
 
     pub fn vault(&self) -> Result<Vault, String> {
+        self.recover_receipt_commit()?;
         match self.read(VAULT)? {
             Some(bytes) => Vault::from_bytes(&bytes),
             None => Ok(Vault::new()),
@@ -520,6 +610,7 @@ impl Store {
     }
 
     pub fn save_vault(&self, vault: &Vault) -> Result<(), String> {
+        self.recover_receipt_commit()?;
         self.write(VAULT, &vault.to_bytes())
     }
 
@@ -600,8 +691,34 @@ impl Store {
     }
 
     fn write(&self, name: &str, plain: &[u8]) -> Result<(), String> {
+        #[cfg(test)]
+        {
+            let hook = self.fault.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            if let Some(hook) = hook {
+                if let Some(err) = hook(FaultOp::Write, name) {
+                    return Err(err);
+                }
+            }
+        }
         let out = encrypt_file(&self.key, name, plain)?;
         os::write_private(&self.dir.join(name), &out).map_err(|e| e.to_string())
+    }
+
+    fn remove(&self, name: &str) -> Result<(), String> {
+        #[cfg(test)]
+        {
+            let hook = self.fault.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            if let Some(hook) = hook {
+                if let Some(err) = hook(FaultOp::Remove, name) {
+                    return Err(err);
+                }
+            }
+        }
+        match fs::remove_file(self.dir.join(name)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     fn read(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
@@ -639,6 +756,47 @@ fn decrypt_file(key: &MasterKey, name: &str, bytes: &[u8]) -> Result<Zeroizing<V
         .decrypt(Nonce::from_slice(&bytes[5..17]), Payload { msg: &bytes[17..], aad: &aad })
         .map_err(|_| damaged())?;
     Ok(Zeroizing::new(plain))
+}
+
+fn encode_receipt_wal(vault: &[u8], keyring: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+    let vault_len = u32::try_from(vault.len()).map_err(|_| "The receipt recovery record is too large.".to_string())?;
+    let keyring_len = u32::try_from(keyring.len()).map_err(|_| "The receipt recovery record is too large.".to_string())?;
+    let total = WAL_MAGIC
+        .len()
+        .checked_add(1 + 4)
+        .and_then(|n| n.checked_add(vault.len()))
+        .and_then(|n| n.checked_add(4))
+        .and_then(|n| n.checked_add(keyring.len()))
+        .ok_or_else(|| "The receipt recovery record is too large.".to_string())?;
+    let mut out = Zeroizing::new(Vec::with_capacity(total));
+    out.extend_from_slice(WAL_MAGIC);
+    out.push(VERSION);
+    out.extend_from_slice(&vault_len.to_le_bytes());
+    out.extend_from_slice(vault);
+    out.extend_from_slice(&keyring_len.to_le_bytes());
+    out.extend_from_slice(keyring);
+    Ok(out)
+}
+
+fn decode_receipt_wal(bytes: &[u8]) -> Result<(Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>), String> {
+    let damaged = || "The receipt recovery record is damaged.".to_string();
+    if bytes.len() < WAL_MAGIC.len() + 1 + 4 + 4 || &bytes[..4] != WAL_MAGIC || bytes[4] != VERSION {
+        return Err(damaged());
+    }
+    let mut at = WAL_MAGIC.len() + 1;
+    let vault_len = u32::from_le_bytes(bytes.get(at..at + 4).ok_or_else(damaged)?.try_into().unwrap()) as usize;
+    at += 4;
+    let vault_end = at.checked_add(vault_len).ok_or_else(damaged)?;
+    let vault = bytes.get(at..vault_end).ok_or_else(damaged)?;
+    at = vault_end;
+    let keyring_len = u32::from_le_bytes(bytes.get(at..at + 4).ok_or_else(damaged)?.try_into().unwrap()) as usize;
+    at += 4;
+    let keyring_end = at.checked_add(keyring_len).ok_or_else(damaged)?;
+    let keyring = bytes.get(at..keyring_end).ok_or_else(damaged)?;
+    if keyring_end != bytes.len() {
+        return Err(damaged());
+    }
+    Ok((Zeroizing::new(vault.to_vec()), Zeroizing::new(keyring.to_vec())))
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {
@@ -806,7 +964,13 @@ mod tests {
         // running as you could read.
         let (old, backend) = os::master_key(&dir, "t", os::OLD_KEY_BACKEND).unwrap();
         let key = old.0.clone();
-        let store = Store { dir: dir.clone(), profile: "t".into(), key: old };
+        let store = Store {
+            dir: dir.clone(),
+            profile: "t".into(),
+            key: old,
+            #[cfg(test)]
+            fault: std::sync::Mutex::new(None),
+        };
         let mut vault = store.vault().unwrap();
         vault.add("Dialpad", None, None, &Secret::new(secret.to_vec()), Keep::Forever, 1);
         store.save_vault(&vault).unwrap();

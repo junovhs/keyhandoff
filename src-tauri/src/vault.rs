@@ -125,6 +125,7 @@ struct Items {
     opened: Vec<[u8; 16]>,
 }
 
+#[derive(Clone)]
 pub struct Vault {
     key: Zeroizing<[u8; 32]>,
     items: Vec<Item>,
