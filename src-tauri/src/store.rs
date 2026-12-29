@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
-use keyhandoff_seal::{Identity, Keyring};
+use keyhandoff_seal::{Identity, Keyring, Request};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -145,6 +145,14 @@ pub struct Alert {
     pub seen: bool,
 }
 
+/// A card lock that has already been spent, remembered until it expires so
+/// re-importing the same or an older card can never resurrect it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpentLock {
+    pub id: [u8; 16],
+    pub expires_at: u64,
+}
+
 /// Someone whose card you opened: their computer and the locks you can still
 /// seal a key to, each used once.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -153,6 +161,15 @@ pub struct Contact {
     pub identity: [u8; 32],
     /// Requests from their card, as sent.
     pub locks: Vec<Vec<u8>>,
+    /// Request IDs already spent from this contact's cards, kept until expiry.
+    #[serde(default)]
+    pub spent: Vec<SpentLock>,
+    /// Request IDs whose spent state is uncertain (from a restored backup).
+    #[serde(default)]
+    pub uncertain: Vec<[u8; 16]>,
+    /// True when restored from a backup with locks and no fresh card imported yet.
+    #[serde(default)]
+    pub restored_snapshot: bool,
 }
 
 /// A team: a name and the contacts in it, on this computer. Anyone can set up
@@ -410,6 +427,29 @@ impl Locked {
             }
             let json = Zeroizing::new(serde_json::to_vec(&folder_teams).map_err(|e| e.to_string())?);
             *ft_bytes = encrypt_file(&key, FOLDER_TEAMS, &json)?;
+        }
+        // Stamp every restored contact with non-empty locks as uncertain in
+        // memory BEFORE writing contacts.bin or keyslots.bin so a backup
+        // without spent-lock history never appears fresh.
+        if let Some((_, c_bytes)) = files.iter_mut().find(|(n, _)| n == CONTACTS) {
+            let plain = decrypt_file(&key, CONTACTS, c_bytes)?;
+            let mut contacts: Vec<Contact> =
+                serde_json::from_slice(&plain).map_err(|_| "The contacts file is damaged.".to_string())?;
+            for contact in &mut contacts {
+                if !contact.locks.is_empty() {
+                    contact.restored_snapshot = true;
+                    for raw in &contact.locks {
+                        if let Ok(req) = Request::parse(raw) {
+                            let id = req.id();
+                            if !contact.uncertain.contains(&id) {
+                                contact.uncertain.push(id);
+                            }
+                        }
+                    }
+                }
+            }
+            let json = Zeroizing::new(serde_json::to_vec(&contacts).map_err(|e| e.to_string())?);
+            *c_bytes = encrypt_file(&key, CONTACTS, &json)?;
         }
         // The slots go last: until they exist, the profile still reads as new.
         let written = files

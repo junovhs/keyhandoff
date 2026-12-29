@@ -87,6 +87,8 @@ export interface ContactView {
   computer: string;
   /** Keys you can still send with the card you have. */
   sends_left: number;
+  /** True when the card came from a restored backup and spent state is uncertain. */
+  uncertain: boolean;
   /** Their computer is on this network with Nearby on. */
   nearby: boolean;
 }

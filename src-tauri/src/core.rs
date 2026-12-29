@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::os::{self, Captured, Clip, Peer};
 use crate::folder::{self, FolderObservation};
 use crate::nearby::{self, Nearby, OnObject};
-use crate::store::{Alert, Approval, CommitError, Overnight, Contact, FolderTeam, KeeperAuthority, Role, RunRecord, Settings, Store, Team, Tripwire};
+use crate::store::{Alert, Approval, CommitError, Overnight, Contact, FolderTeam, KeeperAuthority, Role, RunRecord, Settings, SpentLock, Store, Team, Tripwire};
 use rand_core::{OsRng, RngCore};
 use crate::vault::{Item, Keep, TeamLink, TeamLinkKind, Vault};
 use zeroize::Zeroizing;
@@ -356,6 +356,8 @@ pub struct ContactView {
     pub computer: String,
     /// Keys you can still send with the card you have.
     pub sends_left: usize,
+    /// True when the card came from a restored backup and spent state is uncertain.
+    pub uncertain: bool,
     /// Their computer is on this network with Nearby on.
     pub nearby: bool,
 }
@@ -711,21 +713,20 @@ impl Handoff {
         let (label, secret) = core.kept(key_id)?;
         let t = now();
         let contact = core.contacts.iter_mut().find(|c| hex32(&c.identity) == contact_id).ok_or("That contact is no longer here.")?;
-        contact.locks.retain(|l| Request::parse(l).is_ok_and(|r| !r.is_expired(t)));
+        let pruned = prune_contact(contact, t);
         let (name, contact_identity) = (contact.name.clone(), contact.identity);
-        // A random lock: if one card copy reached several people, two of
-        // them are unlikely to pick the same lock.
-        let lock = (!contact.locks.is_empty()).then(|| contact.locks[OsRng.next_u32() as usize % contact.locks.len()].clone());
-        core.store.save_contacts(&core.contacts)?;
-        let lock = lock.ok_or_else(|| format!("You've used up {name}'s card. Ask {name} for a new one."))?;
-        let request = Request::parse(&lock).map_err(|e| e.to_string())?;
+        let request = pick_locks(contact, t, 1).into_iter().next();
+        if pruned {
+            core.store.save_contacts(&core.contacts)?;
+        }
+        let request = request.ok_or_else(|| format!("You've used up {name}'s card. Ask {name} for a new one."))?;
         let payload = Payload { label, note: core.settings.name.clone(), secret };
-        let sealed = keyhandoff_seal::seal(&core.identity, &request, &payload, now()).map_err(|e| e.to_string())?;
+        let sealed = keyhandoff_seal::seal(&core.identity, &request, &payload, t).map_err(|e| e.to_string())?;
         drop(payload);
-        core.use_lock(request.id())?;
         let text = armor::sealed_text(&sealed, &name);
         let file = core.outbox.join(file_name("Key for", &name));
         os::write_private(&file, text.as_bytes()).map_err(|e| e.to_string())?;
+        core.use_locks(&[(contact_identity, request.id(), request.expires_at())])?;
         let used_up = core.used_up(&[contact_identity]);
         core.safe = Safe::Sealed { for_name: name, team: false, file, text, used_up, to: Some(contact_identity) };
         Ok(())
@@ -1422,36 +1423,44 @@ impl Handoff {
             return Err("The keys for this team changed before sealing. Review Welcome again.".into());
         }
         let t = now();
-        let locks = unexpired_locks(&contact, t);
-        if locks.len() < items.len() {
+        let (contact_name, contact_identity, picked, available) = {
+            let contact_mut = core
+                .contacts
+                .iter_mut()
+                .find(|c| c.identity == contact.identity)
+                .ok_or("That person is no longer on your contacts list.")?;
+            let pruned = prune_contact(contact_mut, t);
+            let picked = pick_locks(contact_mut, t, items.len());
+            let available = unexpired_locks(contact_mut, t).len();
+            let info = (contact_mut.name.clone(), contact_mut.identity, picked, available);
+            if pruned {
+                core.store.save_contacts(&core.contacts)?;
+            }
+            info
+        };
+        if picked.len() < items.len() {
             return Err(format!(
-                "{}'s card has {} sends left and {} has {} keys. Ask {} for a new card.",
-                contact.name,
-                locks.len(),
+                "{contact_name}'s card has {available} sends left and {} has {} keys. Ask {contact_name} for a new card.",
                 team.name,
-                items.len(),
-                contact.name
+                items.len()
             ));
         }
         let mut parts = Vec::with_capacity(items.len());
         let mut used = Vec::with_capacity(items.len());
-        for (item, lock) in items.iter().zip(&locks) {
+        for (item, request) in items.iter().zip(&picked) {
             let secret = core.vault.secret(item.id).ok_or("A team key couldn't be opened.")?;
-            let request = Request::parse(lock).map_err(|e| e.to_string())?;
             let payload = Payload { label: item.label.clone(), note: core.settings.name.clone(), secret };
-            parts.push(keyhandoff_seal::seal(&core.identity, &request, &payload, t).map_err(|e| e.to_string())?);
-            used.push(request.id());
+            parts.push(keyhandoff_seal::seal(&core.identity, request, &payload, t).map_err(|e| e.to_string())?);
+            used.push((contact_identity, request.id(), request.expires_at()));
         }
         let bundle = Bundle::new(&team.name, &parts).map_err(|e| e.to_string())?;
-        let line = format!("{}'s {} keys for {}. Only {}'s computer can open them, once each.", team.name, items.len(), contact.name, contact.name);
+        let line = format!("{}'s {} keys for {}. Only {}'s computer can open them, once each.", team.name, items.len(), contact_name, contact_name);
         let text = armor::bundle_text(&bundle, &line).map_err(|_| "That's too many keys for one file.".to_string())?;
-        let file = core.outbox.join(file_name(&format!("{} keys for", team.name), &contact.name));
+        let file = core.outbox.join(file_name(&format!("{} keys for", team.name), &contact_name));
         os::write_private(&file, text.as_bytes()).map_err(|e| e.to_string())?;
         (self.clipboard.offer)(&file, text)?;
-        for id in used {
-            core.use_lock(id)?;
-        }
-        core.notice = Some(format!("Copied {}'s welcome: {} {} keys. Send it to {}.", contact.name, items.len(), team.name, contact.name));
+        core.use_locks(&used)?;
+        core.notice = Some(format!("Copied {contact_name}'s welcome: {} {} keys. Send it to {contact_name}.", items.len(), team.name));
         Ok(())
     }
 
@@ -2443,7 +2452,7 @@ impl Core {
             .map(|n| n.pairing())
             .unwrap_or_default()
             .into_iter()
-            .map(|(fp, name)| ContactView { id: fp.clone(), name, computer: fp, sends_left: 0, nearby: true })
+            .map(|(fp, name)| ContactView { id: fp.clone(), name, computer: fp, sends_left: 0, uncertain: false, nearby: true })
             .collect();
         let with = pairing.with.as_ref();
         let code = with.and_then(|w| Some(nearby::pairing_code(w.sent.as_ref()?, w.got.as_ref()?.to_bytes())));
@@ -2675,11 +2684,11 @@ impl Core {
                     .iter()
                     .filter(|m| m.team_id() == team.id && m.keeper() == me)
                     .filter(|m| !added.iter().any(|a| a.member() == m.member()) && !declined.contains(m.member().as_bytes()))
-                    .map(|m| ContactView { id: hex32(m.member().as_bytes()), name: m.name().to_string(), computer: m.member().fingerprint(), sends_left: 0, nearby: false })
+                    .map(|m| ContactView { id: hex32(m.member().as_bytes()), name: m.name().to_string(), computer: m.member().fingerprint(), sends_left: 0, uncertain: false, nearby: false })
                     .collect();
                 let people = added
                     .iter()
-                    .map(|m| ContactView { id: hex32(m.member().as_bytes()), name: m.name().to_string(), computer: m.member().fingerprint(), sends_left: 0, nearby: false })
+                    .map(|m| ContactView { id: hex32(m.member().as_bytes()), name: m.name().to_string(), computer: m.member().fingerprint(), sends_left: 0, uncertain: false, nearby: false })
                     .collect();
                 let to_replace = self.vault.items().iter().filter(|i| to_replace.contains(&i.id)).map(|i| i.label.clone()).collect();
                 let auth_str = match authority {
@@ -2828,29 +2837,36 @@ impl Core {
         Ok((item.label.clone(), secret))
     }
 
-    /// Seal `secret` to every member of `team`, one random lock each, into one
-    /// bundle file. Spends the locks only once every part is sealed.
+    /// Seal `secret` to every member of `team`, one lock each, into one
+    /// bundle file. Spends the locks only once every part is sealed and written.
     fn seal_bundle(&mut self, team: &Team, label: &str, secret: &Secret) -> Result<(PathBuf, String), String> {
         let team_name = team.name.clone();
+        let t = now();
+        let mut pruned_any = false;
+        for c in &mut self.contacts {
+            if team.members.contains(&c.identity) {
+                pruned_any |= prune_contact(c, t);
+            }
+        }
+        if pruned_any {
+            self.store.save_contacts(&self.contacts)?;
+        }
         let mut parts = Vec::new();
         let mut used = Vec::new();
         for member in self.team_members(team) {
-            if member.locks.is_empty() {
+            let Some(request) = pick_locks(member, t, 1).into_iter().next() else {
                 return Err(format!("Ask {} for a new card first.", member.name));
-            }
-            let request = Request::parse(&member.locks[OsRng.next_u32() as usize % member.locks.len()]).map_err(|e| e.to_string())?;
+            };
             let payload = Payload { label: label.to_string(), note: self.settings.name.clone(), secret: Secret::new(secret.expose().to_vec()) };
-            parts.push(keyhandoff_seal::seal(&self.identity, &request, &payload, now()).map_err(|e| e.to_string())?);
-            used.push(request.id());
+            parts.push(keyhandoff_seal::seal(&self.identity, &request, &payload, t).map_err(|e| e.to_string())?);
+            used.push((member.identity, request.id(), request.expires_at()));
         }
         let bundle = Bundle::new(&team_name, &parts).map_err(|e| e.to_string())?;
         let line = format!("A key for the {team_name} team. Each member's KeyHandoff opens its own, once.");
         let text = armor::bundle_text(&bundle, &line).map_err(|_| "That team is too big for one file.".to_string())?;
         let file = self.outbox.join(file_name("Key for", &team_name));
         os::write_private(&file, text.as_bytes()).map_err(|e| e.to_string())?;
-        for id in used {
-            self.use_lock(id)?;
-        }
+        self.use_locks(&used)?;
         Ok((file, text))
     }
 
@@ -2922,34 +2938,109 @@ impl Core {
         }
     }
 
-    /// Open someone's card: they become a contact (replacing an older card of
-    /// theirs) with its unexpired locks.
+    /// Open someone's card: merge genuinely new unexpired locks while never
+    /// resurrecting spent locks or discarding unexpired locks from another card.
     fn add_contact(&mut self, card: &Card) -> Result<(), String> {
         if card.holder() == self.identity.public() {
             return Err("This is your own card. Send it to people who'll send you keys.".into());
         }
         let t = now();
-        let locks: Vec<Vec<u8>> = card.locks().iter().filter(|l| !l.is_expired(t)).map(|l| l.to_bytes().to_vec()).collect();
-        if locks.is_empty() {
+        let incoming: Vec<&Request> = card.locks().iter().filter(|l| !l.is_expired(t)).collect();
+        if incoming.is_empty() {
             return Err("This card ran out. Ask them for a new one.".into());
         }
         let identity = *card.holder().as_bytes();
-        self.contacts.retain(|c| c.identity != identity);
-        self.contacts.push(Contact { name: card.name().to_string(), identity, locks });
-        self.store.save_contacts(&self.contacts)?;
+        if let Some(existing) = self.contacts.iter_mut().find(|c| c.identity == identity) {
+            let pruned = prune_contact(existing, t);
+            let mut existing_ids: std::collections::HashSet<[u8; 16]> = existing
+                .locks
+                .iter()
+                .filter_map(|l| Request::parse(l).ok().map(|r| r.id()))
+                .collect();
+            let spent_ids: std::collections::HashSet<[u8; 16]> = existing.spent.iter().map(|s| s.id).collect();
+            let overlapped = incoming.iter().any(|r| existing_ids.contains(&r.id()) || spent_ids.contains(&r.id()));
+            let mut added_any = false;
+            if overlapped {
+                // Every Card is immutable with fresh random 128-bit request IDs, so
+                // any overlapped card is an already-imported card whose missing
+                // locks were already spent (locally or before a backup restore).
+                // Never clear restored_snapshot and never add locks back.
+            } else {
+                // Zero overlap with both locks and spent + >= 1 unexpired lock:
+                // this is a brand-new card (even if created in the same Unix second).
+                for r in &incoming {
+                    let id = r.id();
+                    if existing_ids.insert(id) {
+                        existing.locks.push(r.to_bytes().to_vec());
+                        added_any = true;
+                    }
+                }
+                existing.restored_snapshot = false;
+            }
+            let name_changed = existing.name != card.name();
+            if name_changed {
+                existing.name = card.name().to_string();
+            }
+            if existing.locks.is_empty() {
+                let name = existing.name.clone();
+                if pruned || name_changed {
+                    self.store.save_contacts(&self.contacts)?;
+                }
+                return Err(format!(
+                    "You've already used up this card from {name}. Ask {name} for a fresh card."
+                ));
+            }
+            if pruned || added_any || !overlapped || name_changed {
+                self.store.save_contacts(&self.contacts)?;
+            }
+        } else {
+            let mut seen = std::collections::HashSet::new();
+            let mut locks = Vec::with_capacity(incoming.len());
+            for r in incoming {
+                if seen.insert(r.id()) {
+                    locks.push(r.to_bytes().to_vec());
+                }
+            }
+            self.contacts.push(Contact {
+                name: card.name().to_string(),
+                identity,
+                locks,
+                spent: Vec::new(),
+                uncertain: Vec::new(),
+                restored_snapshot: false,
+            });
+            self.store.save_contacts(&self.contacts)?;
+        }
         self.added = Some(identity);
         self.accepted = None;
         self.asked = None;
         Ok(())
     }
 
-    /// A key was sealed to this lock: if it came from a contact's card, it's spent.
-    fn use_lock(&mut self, used: [u8; 16]) -> Result<(), String> {
-        let before: usize = self.contacts.iter().map(|c| c.locks.len()).sum();
-        for c in &mut self.contacts {
-            c.locks.retain(|l| Request::parse(l).map_or(true, |r| r.id() != used));
+    /// Record locks as spent, remove them from `locks` and `uncertain`, and
+    /// persist contacts once.
+    fn use_locks(&mut self, used: &[([u8; 32], [u8; 16], u64)]) -> Result<(), String> {
+        let mut changed = false;
+        for &(identity, req_id, expires_at) in used {
+            let Some(c) = self.contacts.iter_mut().find(|c| c.identity == identity) else {
+                continue;
+            };
+            let before_locks = c.locks.len();
+            c.locks.retain(|l| Request::parse(l).map_or(true, |r| r.id() != req_id));
+            if c.locks.len() != before_locks {
+                changed = true;
+            }
+            let before_uncertain = c.uncertain.len();
+            c.uncertain.retain(|id| *id != req_id);
+            if c.uncertain.len() != before_uncertain {
+                changed = true;
+            }
+            if !c.spent.iter().any(|s| s.id == req_id) {
+                c.spent.push(SpentLock { id: req_id, expires_at });
+                changed = true;
+            }
         }
-        if self.contacts.iter().map(|c| c.locks.len()).sum::<usize>() != before {
+        if changed {
             self.store.save_contacts(&self.contacts)?;
         }
         Ok(())
@@ -2958,8 +3049,13 @@ impl Core {
     /// After a send: "Ask Ann for a new card." when it took the last lock of
     /// any of these contacts' cards.
     fn used_up(&self, identities: &[[u8; 32]]) -> Option<String> {
-        let names: Vec<String> =
-            self.contacts.iter().filter(|c| identities.contains(&c.identity) && c.locks.is_empty()).map(|c| c.name.clone()).collect();
+        let t = now();
+        let names: Vec<String> = self
+            .contacts
+            .iter()
+            .filter(|c| identities.contains(&c.identity) && unexpired_locks(c, t).is_empty())
+            .map(|c| c.name.clone())
+            .collect();
         match names.as_slice() {
             [] => None,
             [one] => Some(format!("That was the last key {one}'s card could take. Ask {one} for a new one.")),
@@ -2968,9 +3064,12 @@ impl Core {
     }
 
     fn contact_view(&self, c: &Contact) -> ContactView {
+        let t = now();
         let computer = PublicIdentity::from_bytes(c.identity).map(|p| p.fingerprint()).unwrap_or_default();
         let nearby = self.nearby.as_ref().is_some_and(|n| n.find(&computer).is_some());
-        ContactView { id: hex32(&c.identity), name: c.name.clone(), computer, sends_left: c.locks.len(), nearby }
+        let sends_left = unexpired_locks(c, t).len();
+        let uncertain = is_contact_uncertain(c, t);
+        ContactView { id: hex32(&c.identity), name: c.name.clone(), computer, sends_left, uncertain, nearby }
     }
 
     /// Destinations to refuse: ones your programs tried to send a placeholder
@@ -3230,6 +3329,13 @@ impl Core {
         if self.keyring.purge_expired(t) > 0 {
             self.store.save_keyring(&self.keyring)?;
         }
+        let mut contacts_changed = false;
+        for c in &mut self.contacts {
+            contacts_changed |= prune_contact(c, t);
+        }
+        if contacts_changed {
+            self.store.save_contacts(&self.contacts)?;
+        }
         Ok(())
     }
 
@@ -3416,6 +3522,76 @@ impl Core {
 
 fn unexpired_locks(contact: &Contact, t: u64) -> Vec<Vec<u8>> {
     contact.locks.iter().filter(|l| Request::parse(l).is_ok_and(|r| !r.is_expired(t))).cloned().collect()
+}
+
+fn prune_contact(contact: &mut Contact, t: u64) -> bool {
+    let before_locks = contact.locks.len();
+    let before_spent = contact.spent.len();
+    let before_uncertain = contact.uncertain.len();
+    let mut live_ids = std::collections::HashSet::new();
+    contact.locks.retain(|l| match Request::parse(l) {
+        Ok(r) if !r.is_expired(t) => {
+            live_ids.insert(r.id());
+            true
+        }
+        _ => false,
+    });
+    contact.spent.retain(|s| s.expires_at > t);
+    contact.uncertain.retain(|id| live_ids.contains(id));
+    contact.locks.len() != before_locks
+        || contact.spent.len() != before_spent
+        || contact.uncertain.len() != before_uncertain
+}
+
+fn is_contact_uncertain(contact: &Contact, t: u64) -> bool {
+    let unexpired: Vec<[u8; 16]> = contact
+        .locks
+        .iter()
+        .filter_map(|l| Request::parse(l).ok().filter(|r| !r.is_expired(t)).map(|r| r.id()))
+        .collect();
+    !unexpired.is_empty() && (contact.restored_snapshot || unexpired.iter().all(|id| contact.uncertain.contains(id)))
+}
+
+fn order_batch_random_newest_first(mut items: Vec<Request>) -> Vec<Request> {
+    if items.len() <= 1 {
+        return items;
+    }
+    let mut by_batch: std::collections::BTreeMap<std::cmp::Reverse<u64>, Vec<Request>> = std::collections::BTreeMap::new();
+    for req in items.drain(..) {
+        by_batch.entry(std::cmp::Reverse(req.created_at())).or_default().push(req);
+    }
+    let mut out = Vec::new();
+    for (_, mut batch) in by_batch {
+        for i in (1..batch.len()).rev() {
+            let j = (OsRng.next_u32() as usize) % (i + 1);
+            batch.swap(i, j);
+        }
+        out.extend(batch);
+    }
+    out
+}
+
+/// Choose up to `count` unexpired locks: non-uncertain (fresh) locks from the
+/// newest `created_at` batch first (randomly within each batch), falling back
+/// to uncertain locks only after fresh locks are used.
+fn pick_locks(contact: &Contact, t: u64, count: usize) -> Vec<Request> {
+    let mut fresh = Vec::new();
+    let mut uncertain = Vec::new();
+    for raw in &contact.locks {
+        let Ok(req) = Request::parse(raw) else { continue };
+        if req.is_expired(t) {
+            continue;
+        }
+        if contact.uncertain.contains(&req.id()) {
+            uncertain.push(req);
+        } else {
+            fresh.push(req);
+        }
+    }
+    let mut ordered = order_batch_random_newest_first(fresh);
+    ordered.extend(order_batch_random_newest_first(uncertain));
+    ordered.truncate(count);
+    ordered
 }
 
 /// Bring a team version's keys into the vault: new ones are added under the
@@ -4014,6 +4190,352 @@ mod tests {
         assert!(ben.handoff.welcome_reviewed(&ops, &priya_id, &reviewed_ids).is_err());
 
         for d in [ben.data, priya.data] { let _ = fs::remove_dir_all(d); }
+    }
+
+    fn send_out_handoff(handoff: &Handoff) -> PathBuf {
+        handoff.copy_sealed().unwrap();
+        let (file, _) = offered();
+        let kept = temp("sealed.handoff");
+        fs::copy(&file, &kept).unwrap();
+        handoff.close_safe();
+        assert!(!file.exists(), "the sender keeps no sealed file after Done");
+        kept
+    }
+
+    #[test]
+    fn reimport_same_card_keeps_spent_locks_spent_and_fresh_card_restores() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let (ann, ben_dir) = (app("Ann"), temp("Ben"));
+        const PASS: &str = "correct-horse-battery-staple";
+        let (b_store, b_settings, _code) = crate::store::Locked::open_in(ben_dir.clone(), "ben").unwrap().set_up(PASS).unwrap();
+        let ben = Handoff::open(b_store, b_settings, ben_dir.join("outbox"), fake(), Box::new(|| {})).unwrap();
+
+        ann.handoff.prepare_card().unwrap();
+        let (file, _) = ann.handoff.drag_source("request").unwrap();
+        let card_copy = temp("ann-card.handoff");
+        fs::copy(&file, &card_copy).unwrap();
+        ann.handoff.dismiss();
+
+        ben.open_path(&card_copy).unwrap();
+        let contact = ben.view().added.unwrap().id;
+        assert_eq!(ben.view().contacts[0].sends_left, CARD_LOCKS);
+        assert!(!ben.view().contacts[0].uncertain);
+
+        // Send 1 key, then re-import the exact same card before and after restart.
+        let id0 = {
+            let mut core = ben.lock();
+            let id = core.vault.add("Key 0", None, None, &Secret::new(b"synthetic-val-0".to_vec()), Keep::Forever, now());
+            core.store.save_vault(&core.vault).unwrap();
+            hex(&id)
+        };
+        ben.send_kept(&contact, &id0).unwrap();
+        let sealed0 = send_out_handoff(&ben);
+        assert_eq!(ben.view().contacts[0].sends_left, CARD_LOCKS - 1);
+
+        // Reimport before restart: Ok, counter stays 11.
+        ben.open_path(&card_copy).unwrap();
+        assert_eq!(ben.view().contacts[0].sends_left, CARD_LOCKS - 1);
+
+        // Restart Ben and reimport again: counter still stays 11.
+        drop(ben);
+        let (b_store2, b_settings2) = crate::store::Locked::open_in(ben_dir.clone(), "ben").unwrap().unlock(PASS).unwrap();
+        let ben = Handoff::open(b_store2, b_settings2, ben_dir.join("outbox"), fake(), Box::new(|| {})).unwrap();
+        assert_eq!(ben.view().contacts[0].sends_left, CARD_LOCKS - 1);
+        ben.open_path(&card_copy).unwrap();
+        assert_eq!(ben.view().contacts[0].sends_left, CARD_LOCKS - 1);
+
+        // Open first key on Ann and verify decrypted value.
+        ann.handoff.open_path(&sealed0).unwrap();
+        let accepted0 = ann.handoff.view().accepted.unwrap();
+        assert_eq!(ann.handoff.lock().vault.secret(parse_id(&accepted0.id).unwrap()).unwrap().expose(), b"synthetic-val-0");
+        assert_eq!(ann.handoff.open_path(&sealed0).unwrap_err(), ALREADY_ACCEPTED);
+
+        // Send and open all remaining 11 keys once each, verifying decrypted values.
+        let mut temp_sealed = vec![sealed0];
+        for i in 1..CARD_LOCKS {
+            let secret_bytes = format!("synthetic-val-{i}").into_bytes();
+            let id = {
+                let mut core = ben.lock();
+                let id = core.vault.add(&format!("Key {i}"), None, None, &Secret::new(secret_bytes.clone()), Keep::Forever, now());
+                core.store.save_vault(&core.vault).unwrap();
+                hex(&id)
+            };
+            ben.send_kept(&contact, &id).unwrap();
+            let sealed = send_out_handoff(&ben);
+            assert_eq!(ben.view().contacts[0].sends_left, CARD_LOCKS - 1 - i);
+            ann.handoff.open_path(&sealed).unwrap();
+            let accepted = ann.handoff.view().accepted.unwrap();
+            assert_eq!(ann.handoff.lock().vault.secret(parse_id(&accepted.id).unwrap()).unwrap().expose(), secret_bytes.as_slice());
+            assert_eq!(ann.handoff.open_path(&sealed).unwrap_err(), ALREADY_ACCEPTED);
+            temp_sealed.push(sealed);
+        }
+        assert_eq!(ben.view().contacts[0].sends_left, 0);
+
+        // Reimporting the spent card returns an explicit exhausted-card error.
+        let err = ben.open_path(&card_copy).unwrap_err();
+        assert!(err.contains("used up") && err.contains("fresh card"), "unexpected error: {err}");
+        assert_eq!(ben.view().contacts[0].sends_left, 0);
+
+        // A brand-new fresh card restores capacity even within the same Unix second.
+        ann.handoff.prepare_card().unwrap();
+        let (fresh_file, _) = ann.handoff.drag_source("request").unwrap();
+        let fresh_copy = temp("ann-card-fresh.handoff");
+        fs::copy(&fresh_file, &fresh_copy).unwrap();
+        ann.handoff.dismiss();
+
+        ben.open_path(&fresh_copy).unwrap();
+        assert_eq!(ben.view().contacts[0].sends_left, CARD_LOCKS);
+        assert!(!ben.view().contacts[0].uncertain);
+
+        for f in temp_sealed { let _ = fs::remove_file(f); }
+        for f in [card_copy, fresh_copy] { let _ = fs::remove_file(f); }
+        for d in [ann.data, ben_dir] { let _ = fs::remove_dir_all(d); }
+    }
+
+    #[test]
+    fn older_and_expired_card_imports_preserve_newer_unexpired_locks() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let (ann, ben) = (app("Ann"), app("Ben"));
+
+        // Card A from Ann.
+        ann.handoff.prepare_card().unwrap();
+        let (file_a, _) = ann.handoff.drag_source("request").unwrap();
+        let card_a = temp("card-a.handoff");
+        fs::copy(&file_a, &card_a).unwrap();
+        ann.handoff.dismiss();
+
+        ben.handoff.open_path(&card_a).unwrap();
+        let contact = ben.handoff.view().added.unwrap().id;
+        let k0 = hold(&ben, "OldKey", b"synthetic-old-key");
+        ben.handoff.send_kept(&contact, &k0).unwrap();
+        let sealed_old = send_out(&ben);
+        assert_eq!(ben.handoff.view().contacts[0].sends_left, CARD_LOCKS - 1);
+
+        // Fresh Card B from Ann (different locks, zero overlap with A).
+        ann.handoff.prepare_card().unwrap();
+        let (file_b, _) = ann.handoff.drag_source("request").unwrap();
+        let card_b = temp("card-b.handoff");
+        fs::copy(&file_b, &card_b).unwrap();
+        ann.handoff.dismiss();
+
+        ben.handoff.open_path(&card_b).unwrap();
+        assert_eq!(ben.handoff.view().contacts[0].sends_left, (CARD_LOCKS - 1) + CARD_LOCKS);
+
+        // Re-importing older Card A must NOT discard Card B's locks or resurrect A's spent lock.
+        ben.handoff.open_path(&card_a).unwrap();
+        assert_eq!(ben.handoff.view().contacts[0].sends_left, (CARD_LOCKS - 1) + CARD_LOCKS);
+
+        // Importing a completely expired card must return Err without discarding existing locks.
+        let (expired_card_obj, _) = keyhandoff_seal::create_card(&ann.handoff.lock().identity, "Ann", now().saturating_sub(100), 10, 1).unwrap();
+        let err = ben.handoff.lock().add_contact(&expired_card_obj).unwrap_err();
+        assert!(err.contains("ran out"), "expected expired-card error, got: {err}");
+        assert_eq!(ben.handoff.view().contacts[0].sends_left, (CARD_LOCKS - 1) + CARD_LOCKS);
+
+        for f in [card_a, card_b, sealed_old] { let _ = fs::remove_file(f); }
+        for d in [ann.data, ben.data] { let _ = fs::remove_dir_all(d); }
+    }
+
+    #[test]
+    fn failed_send_burns_no_locks_and_shared_card_collisions_stay_spent() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let (ann, ben, cara) = (app("Ann"), app("Ben"), app("Cara"));
+
+        ann.handoff.prepare_card().unwrap();
+        let (file, _) = ann.handoff.drag_source("request").unwrap();
+        let shared_card = temp("shared-ann.handoff");
+        fs::copy(&file, &shared_card).unwrap();
+        ann.handoff.dismiss();
+
+        ben.handoff.open_path(&shared_card).unwrap();
+        let ann_for_ben = ben.handoff.view().added.unwrap().id;
+        cara.handoff.open_path(&shared_card).unwrap();
+        let ann_for_cara = cara.handoff.view().added.unwrap().id;
+
+        // Pre-send failure 1: missing key burns 0 locks.
+        assert!(ben.handoff.send_kept(&ann_for_ben, "00000000000000000000000000000000").is_err());
+        assert_eq!(ben.handoff.view().contacts[0].sends_left, CARD_LOCKS);
+
+        // Pre-send failure 2: outbox write obstacle burns 0 locks.
+        let k1 = hold(&ben, "BlockedKey", b"synthetic-blocked");
+        let obstacle = ben.outbox.join(file_name("Key for", "Ann"));
+        fs::create_dir_all(&obstacle).unwrap();
+        assert!(ben.handoff.send_kept(&ann_for_ben, &k1).is_err());
+        assert_eq!(ben.handoff.view().contacts[0].sends_left, CARD_LOCKS);
+        fs::remove_dir_all(&obstacle).unwrap();
+
+        // Pre-send failure 3: team bundle where one member has 0 locks burns 0 locks on the other member.
+        let dave = app("Dave");
+        let dave_id = give_card(&dave, &ben);
+        let team_id = ben.handoff.save_team(None, "Ops", &[ann_for_ben.clone(), dave_id.clone()]).unwrap();
+        {
+            let mut core = ben.handoff.lock();
+            if let Some(c) = core.contacts.iter_mut().find(|c| hex32(&c.identity) == dave_id) {
+                c.locks.clear();
+            }
+            core.store.save_contacts(&core.contacts).unwrap();
+        }
+        assert!(ben.handoff.send_kept_to_team(&team_id, &k1).is_err());
+        let ann_left = ben.handoff.view().contacts.iter().find(|c| c.id == ann_for_ben).unwrap().sends_left;
+        assert_eq!(ann_left, CARD_LOCKS, "insufficient locks on Dave must burn 0 locks on Ann");
+
+        // Two independent senders given the same card: Ben sends one key and opens it on Ann.
+        ben.handoff.send_kept(&ann_for_ben, &k1).unwrap();
+        let ben_sealed = send_out(&ben);
+        assert_eq!(ben.handoff.view().contacts.iter().find(|c| c.id == ann_for_ben).unwrap().sends_left, CARD_LOCKS - 1);
+        ann.handoff.open_path(&ben_sealed).unwrap();
+        let acc = ann.handoff.view().accepted.unwrap();
+        assert_eq!(ann.handoff.lock().vault.secret(parse_id(&acc.id).unwrap()).unwrap().expose(), b"synthetic-blocked");
+
+        // Simulate Cara sealing to the EXACT lock Ben already spent (collision on shared card).
+        let spent_id = ben.handoff.lock().contacts.iter().find(|c| hex32(&c.identity) == ann_for_ben).unwrap().spent[0].id;
+        let colliding_raw = cara
+            .handoff
+            .lock()
+            .contacts
+            .iter()
+            .find(|c| hex32(&c.identity) == ann_for_cara)
+            .unwrap()
+            .locks
+            .iter()
+            .find(|raw| Request::parse(raw).is_ok_and(|r| r.id() == spent_id))
+            .unwrap()
+            .clone();
+        let colliding_req = Request::parse(&colliding_raw).unwrap();
+        let cara_sealed = {
+            let mut core = cara.handoff.lock();
+            let payload = Payload { label: "CollideKey".into(), note: "Cara".into(), secret: Secret::new(b"synthetic-collide".to_vec()) };
+            let sealed = keyhandoff_seal::seal(&core.identity, &colliding_req, &payload, now()).unwrap();
+            let text = armor::sealed_text(&sealed, "Ann");
+            let f = temp("cara-collide.handoff");
+            os::write_private(&f, text.as_bytes()).unwrap();
+            let ann_bytes = *ann.handoff.lock().identity.public().as_bytes();
+            core.use_locks(&[(ann_bytes, colliding_req.id(), colliding_req.expires_at())]).unwrap();
+            f
+        };
+        assert_eq!(ann.handoff.open_path(&cara_sealed).unwrap_err(), ALREADY_ACCEPTED);
+        assert_eq!(cara.handoff.view().contacts[0].sends_left, CARD_LOCKS - 1, "post-seal rejected lock stays spent");
+
+        // Cara sends another key using a different lock: succeeds and Ann decrypts actual value.
+        let k2 = hold(&cara, "CaraOk", b"synthetic-cara-ok");
+        cara.handoff.send_kept(&ann_for_cara, &k2).unwrap();
+        let cara_ok = send_out(&cara);
+        ann.handoff.open_path(&cara_ok).unwrap();
+        let acc2 = ann.handoff.view().accepted.unwrap();
+        assert_eq!(ann.handoff.lock().vault.secret(parse_id(&acc2.id).unwrap()).unwrap().expose(), b"synthetic-cara-ok");
+
+        // Receiver stays consistent: exactly 2 keys (BlockedKey + CaraOk), Ben's spent lock stays spent.
+        assert_eq!(ann.handoff.view().keys.len(), 2);
+        assert_eq!(ben.handoff.view().contacts.iter().find(|c| c.id == ann_for_ben).unwrap().sends_left, CARD_LOCKS - 1);
+
+        for f in [shared_card, ben_sealed, cara_sealed, cara_ok] { let _ = fs::remove_file(f); }
+        for d in [ann.data, ben.data, cara.data, dave.data] { let _ = fs::remove_dir_all(d); }
+    }
+
+    #[test]
+    fn restored_backup_legacy_contact_flags_uncertain_until_fresh_card() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let (ann, ben_dir, restored_dir) = (app("Ann"), temp("BenSrc"), temp("BenRestored"));
+        const PASS: &str = "correct-horse-battery-staple";
+        const NEW_PASS: &str = "new-horse-battery-staple-99";
+        let (b_store, b_settings, code) = crate::store::Locked::open_in(ben_dir.clone(), "ben").unwrap().set_up(PASS).unwrap();
+        let ben = Handoff::open(b_store, b_settings, ben_dir.join("outbox"), fake(), Box::new(|| {})).unwrap();
+
+        ann.handoff.prepare_card().unwrap();
+        let (file, _) = ann.handoff.drag_source("request").unwrap();
+        let card1 = temp("legacy-card1.handoff");
+        fs::copy(&file, &card1).unwrap();
+        ann.handoff.dismiss();
+
+        ben.open_path(&card1).unwrap();
+        let ann_id = ben.view().added.unwrap().id;
+        let k0 = {
+            let mut core = ben.lock();
+            let id = core.vault.add("BeforeBackup", None, None, &Secret::new(b"synthetic-before".to_vec()), Keep::Forever, now());
+            core.store.save_vault(&core.vault).unwrap();
+            hex(&id)
+        };
+        ben.send_kept(&ann_id, &k0).unwrap();
+        let sealed_before = send_out_handoff(&ben);
+        assert_eq!(ben.view().contacts[0].sends_left, CARD_LOCKS - 1);
+
+        // Verify legacy 8d58200 contact JSON (without spent/uncertain/restored_snapshot) deserializes cleanly.
+        let legacy_json = {
+            let core = ben.lock();
+            let c = &core.contacts[0];
+            serde_json::json!([{
+                "name": c.name,
+                "identity": c.identity,
+                "locks": c.locks,
+            }])
+        };
+        let parsed_legacy: Vec<Contact> = serde_json::from_value(legacy_json).unwrap();
+        assert!(parsed_legacy[0].spent.is_empty());
+        assert!(parsed_legacy[0].uncertain.is_empty());
+        assert!(!parsed_legacy[0].restored_snapshot);
+
+        // Replace Ben's contacts with the legacy 8d58200 shape and take a backup.
+        let backup = {
+            let mut core = ben.lock();
+            core.contacts = parsed_legacy;
+            core.store.save_contacts(&core.contacts).unwrap();
+            core.store.backup().unwrap()
+        };
+
+        // Restore into a fresh profile.
+        let (r_store, r_settings) = crate::store::Locked::open_in(restored_dir.clone(), "ben").unwrap().restore(&backup, &code, NEW_PASS).unwrap();
+        let restored = Handoff::open(r_store, r_settings, restored_dir.join("outbox"), fake(), Box::new(|| {})).unwrap();
+
+        let cv = &restored.view().contacts[0];
+        assert!(cv.uncertain, "restored contact with locks must be flagged uncertain");
+        assert_eq!(cv.sends_left, CARD_LOCKS - 1);
+
+        // Reimporting the same card must NOT clear uncertain and must NOT resurrect the missing spent lock.
+        restored.open_path(&card1).unwrap();
+        let cv_after = &restored.view().contacts[0];
+        assert!(cv_after.uncertain, "overlapped reimport must not clear uncertain");
+        assert_eq!(cv_after.sends_left, CARD_LOCKS - 1, "must not resurrect missing lock while restored_snapshot is true");
+
+        // Importing a brand-new fresh card (even same Unix second) clears restored_snapshot and uncertain.
+        ann.handoff.prepare_card().unwrap();
+        let (fresh_file, _) = ann.handoff.drag_source("request").unwrap();
+        let card2 = temp("fresh-card2.handoff");
+        fs::copy(&fresh_file, &card2).unwrap();
+        ann.handoff.dismiss();
+
+        let fresh_ids: std::collections::HashSet<[u8; 16]> = {
+            let raw = fs::read_to_string(&card2).unwrap();
+            let bytes = armor::decode(&raw).unwrap();
+            Card::parse(&bytes).unwrap().locks().iter().map(|l| l.id()).collect()
+        };
+
+        restored.open_path(&card2).unwrap();
+        let cv_fresh = &restored.view().contacts[0];
+        assert!(!cv_fresh.uncertain, "fresh non-overlapping card clears uncertain");
+        assert_eq!(cv_fresh.sends_left, (CARD_LOCKS - 1) + CARD_LOCKS);
+
+        // Re-importing the old pre-backup card after a fresh card cleared restored_snapshot
+        // must STILL NOT resurrect the pre-backup spent lock.
+        restored.open_path(&card1).unwrap();
+        assert_eq!(
+            restored.view().contacts[0].sends_left,
+            (CARD_LOCKS - 1) + CARD_LOCKS,
+            "overlapped old card must never resurrect pre-backup spent locks even after fresh card clears restored_snapshot"
+        );
+
+        // Send once: must pick a lock from the fresh card, NOT the old uncertain backup locks.
+        let k1 = {
+            let mut core = restored.lock();
+            let id = core.vault.add("AfterFresh", None, None, &Secret::new(b"synthetic-fresh".to_vec()), Keep::Forever, now());
+            core.store.save_vault(&core.vault).unwrap();
+            hex(&id)
+        };
+        restored.send_kept(&ann_id, &k1).unwrap();
+        let sealed_after = send_out_handoff(&restored);
+        let used_id = restored.lock().contacts[0].spent[0].id;
+        assert!(fresh_ids.contains(&used_id), "send_kept must prioritize fresh locks over uncertain backup locks");
+
+        for f in [card1, card2, sealed_before, sealed_after] { let _ = fs::remove_file(f); }
+        for d in [ann.data, ben_dir, restored_dir] { let _ = fs::remove_dir_all(d); }
     }
 
     #[test]

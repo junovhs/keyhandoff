@@ -843,7 +843,7 @@ function CardSheet({ fileName, computer, run }: { fileName: string; computer: st
         {saved ? <Check size={17}/> : <Download size={17}/>} {saved ? "Save another copy" : "Save card file"}
       </button>
       <button className="quiet" onClick={() => void run(api.copyRequest().then(() => setCopied(true)))}>{copied ? "Copied" : "Copy card instead"}</button>
-      <details className="help"><summary>Card details</summary><p>For one recipient, up to 12 keys. Computer fingerprint: <span className="mono">{computer}</span>.</p></details>
+      <details className="help"><summary>Card details</summary><p>For one recipient, up to 12 keys. Sharing copies of the same card with multiple senders does not guarantee separate deliveries — if sends overlap or run out, share a fresh card. Computer fingerprint: <span className="mono">{computer}</span>.</p></details>
       <span className="grow-space"/><button className="btn secondary" onClick={() => void run(api.dismiss())}>Done</button>
     </section>
   );
@@ -862,7 +862,13 @@ function ContactSheet({ contact, onSend }: { contact: ContactView; onSend: (c: C
           <h2 className="display md">{contact.name}</h2>
         </div>
       </div>
-      <p className="lede">You can send {contact.name} up to {contact.sends_left} keys with this card, any time.</p>
+      <p className="lede">
+        {contact.sends_left === 0
+          ? `${contact.name}'s card is used up. Ask ${contact.name} for a fresh card.`
+          : contact.uncertain
+            ? `${contact.name}'s card came from a restored backup, so its remaining sends (${contact.sends_left}) are uncertain. Ask ${contact.name} for a fresh card.`
+            : `Up to ${contact.sends_left} ${contact.sends_left === 1 ? "send" : "sends"} left on this card. A card copied to other senders shares those sends, so ask ${contact.name} for a fresh card if sends fail or run low.`}
+      </p>
       <p className="help">
         {contact.name}'s computer is <span className="mono">{contact.computer}</span>. If it matters, check it with them.
       </p>
@@ -879,8 +885,13 @@ function ContactSheet({ contact, onSend }: { contact: ContactView; onSend: (c: C
 
 /** At this many sends left or fewer, Send a key marks the contact: time to ask for a new card. */
 const LOW_SENDS = 2;
-const runningLow = (c: ContactView) => c.sends_left <= LOW_SENDS;
-const sendsLeft = (c: ContactView) => (c.sends_left === 0 ? "card used up" : `${c.sends_left} ${c.sends_left === 1 ? "send" : "sends"} left`);
+const runningLow = (c: ContactView) => c.sends_left <= LOW_SENDS || c.uncertain;
+const sendsLeft = (c: ContactView) =>
+  c.sends_left === 0
+    ? "card used up"
+    : c.uncertain
+      ? `${c.sends_left} ${c.sends_left === 1 ? "send" : "sends"} left (uncertain — ask for a new card)`
+      : `${c.sends_left} ${c.sends_left === 1 ? "send" : "sends"} left`;
 
 /** Who Send a key sends to: a contact or a team. */
 /** `folder`: a team folder you keep; the key goes into its next version. */
@@ -898,6 +909,7 @@ function SendSheet({ view, run, start, onEdit, onClose }: { view: View; run: Run
   const { contacts, teams } = view;
   if (to) {
     const selected = view.keys.find((k) => k.id === picked);
+    const recipient = !to.team && !to.folder ? contacts.find((c) => c.id === to.id) : undefined;
     const send = (key: KeyView) => {
       setBusy(true);
       const action = to.folder ? api.shareWithFolderTeam(to.id, key.id) : to.team ? api.sendKeptToTeam(to.id, key.id) : api.sendKept(to.id, key.id);
@@ -909,6 +921,13 @@ function SendSheet({ view, run, start, onEdit, onClose }: { view: View; run: Run
           <h2 className="display md">Send to {to.name}</h2>
           <p className="lede">{view.keys.length ? "Which key?" : "You have no keys to send yet."}</p>
         </div>
+        {recipient && (recipient.uncertain || recipient.sends_left === 0) && (
+          <p className="help">
+            {recipient.sends_left === 0
+              ? `This card is used up. Ask ${recipient.name} for a fresh card.`
+              : `This card came from a restored backup and its remaining sends are uncertain. Ask ${recipient.name} for a fresh card if a send doesn't open.`}
+          </p>
+        )}
         {view.keys.length ? (
           <div className="keys">
             {view.keys.map((k) => (
@@ -999,7 +1018,7 @@ function SendSheet({ view, run, start, onEdit, onClose }: { view: View; run: Run
                   <span className="meta">
                     {c.nearby && <span className="near">Nearby · </span>}
                     <span className={runningLow(c) ? "low" : ""}>
-                      {c.sends_left > 0 ? sendsLeft(c) : "Card used up: ask for a new one"}
+                      {c.sends_left > 0 ? sendsLeft(c) : "Card used up: ask for a fresh card"}
                     </span>
                     {" · "}
                     <span className="mono">{c.computer}</span>
@@ -1412,7 +1431,7 @@ function TeamSheet({ team, contacts, run, onClose }: { team: TeamView | null; co
               </span>
               <span className="who">
                 <span className="nm">{c.name}</span>
-                <span className="meta">{c.sends_left} sends left</span>
+                <span className="meta">{c.sends_left} sends left{c.uncertain ? " · uncertain" : ""}</span>
               </span>
             </button>
             {canWelcome && saved.has(c.id) && (
