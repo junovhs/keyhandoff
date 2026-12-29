@@ -2,30 +2,18 @@
 import "../styles/site.css";
 import Icon from "../components/Icon.astro";
 import Logo from "../components/Logo.astro";
-import type { IconName } from "../components/Icon.astro";
 import StrangeGlyph from "../components/StrangeGlyph.astro";
-import Tile from "../components/Tile.astro";
-import AppIcon from "../components/AppIcon.astro";
-import AppPages from "../components/AppPages.astro";
-import AppGlyph from "../components/AppGlyph.astro";
-import { ArrowUpRight, Check, Clipboard, Crown, Lock, Shield, Radio, Folder, Mail, MessageSquare, FileInput, FolderOpen, IdCard, KeyRound, Plus, Search, Send, Settings, SquareTerminal, UserRound, Vault } from "@lucide/astro";
-import appCss from "../../../src/styles.css?raw";
-import { scopeAppCss } from "../lib/app-css.mjs";
+import Journey from "../components/Journey.astro";
+import { FileCode, FileKey, Terminal, Bot, Users, Check, ArrowDown, KeyRound, LockKeyhole, Vault, ShieldCheck, IdCard, RotateCcw } from "@lucide/astro";
 import { getLatestRelease, formatSize, ALL_RELEASES } from "../lib/releases.mjs";
 
-const title = "KeyHandoff: the open source secrets manager";
-const description = "Keep API keys in a local vault. Share one-time sealed keys and team folders, review AI agent requests and confirm lasting access with Windows Hello. Free and open source.";
+const title = "KeyHandoff — API keys without the copy-paste.";
+const description = "Free, open-source API key manager for Windows, macOS and Linux. Keep keys locally, send encrypted files to teammates and review AI agent access. No account or server required.";
 const GITHUB = "https://github.com/junovhs/keyhandoff";
 // Null until the first release; then the end of the page offers its installers.
 const release = await getLatestRelease();
 
 const MAKER = "https://strangesystems.dev";
-// The team section's opening and closing frames, shown a word at a time.
-const INTRO = "Watch Ben send Ann a key without it ever touching the chat.";
-const OUTRO = "It works over Slack, Teams, email or anything else you already use.";
-// Ben's and Ann's windows are drawn with the app's own stylesheet.
-const APP_CSS = scopeAppCss(appCss);
-
 // The footer only links pages that exist on this site or in the repository.
 const FOOTER: { title: string; links: [string, string][] }[] = [
   { title: "Learn", links: [["User manual", "/docs/"], ["Developer reference", "/docs/reference/"], ["Articles", "/articles/"]] },
@@ -33,20 +21,20 @@ const FOOTER: { title: string; links: [string, string][] }[] = [
 ];
 
 
-// What each reader gets from a plain .env, and from one that holds pointers.
-const READERS: { icon: IconName; name: string; how: string; gets: string; safe: string }[] = [
-  { icon: "bot", name: "AI assistants", how: "Read your project files.", gets: "Can paste your key into a prompt.", safe: "Can only paste a useless pointer." },
-  { icon: "package", name: "A poisoned package", how: "Runs as you on install.", gets: "Uploads your key in seconds.", safe: "Uploads a useless pointer." },
-  { icon: "plugin", name: "A rogue extension", how: "Sees your whole workspace.", gets: "Can send your key anywhere.", safe: "Can only send a pointer." },
-  { icon: "bug", name: "An infostealer", how: "Hunts for this filename.", gets: "Can sell your key to whoever's buying.", safe: "Has nothing worth selling." },
-  { icon: "user", name: "Someone in your session", how: "One search is all it takes.", gets: "Copies your key in one go.", safe: "Copies a pointer, not a key." },
-  { icon: "cloud", name: "Backup and sync", how: "Copies the file off your machine.", gets: "Puts your key in every copy.", safe: "Puts a pointer in every copy." },
-];
-
-const INCIDENTS = [
-  { when: "Aug 2025", name: "Nx", text: "Poisoned releases hunted for .env files.", source: "StepSecurity", href: "https://www.stepsecurity.io/blog/supply-chain-security-alert-popular-nx-build-system-package-compromised-with-data-stealing-malware" },
-  { when: "Sep 2025", name: "Shai-Hulud", text: "A worm that stole tokens to spread itself.", source: "Varonis", href: "https://www.varonis.com/blog/shai-hulud-campaigns" },
-  { when: "May 2026", name: "node-ipc", text: "Its target list: .env.local, .env.production.", source: "Semgrep", href: "https://semgrep.dev/blog/2026/not-your-ipc-but-node-ipc-npm-hit-again-with-supply-chain-attack-but-this-time-its-not-a-worm" },
+// The moving glyph represents the object that crosses each boundary.
+const routes = [
+  [FileCode, "Project", KeyRound, Vault, "Vault"],
+  [IdCard, "Ben", LockKeyhole, FileKey, "Ann"],
+  [Terminal, "Node.js", ShieldCheck, LockKeyhole, "Stripe"],
+  [Bot, "Agent", ShieldCheck, Terminal, "Test run"],
+  [Vault, "Keeper", LockKeyhole, Users, "Ben + Ann"],
+] as const;
+const steps = [
+  { id: "blind-spot", label: "Keep", icon: FileCode, title: "Get the secrets out of your .env.", copy: "Start with a project you already have. Import its keys into your local vault and replace the values with references. For a new key, arm Safe Copy before you copy it from the provider.", link: "Import a .env file", path: "import-env", from: "STRIPE_KEY=sk_test_••••", to: "STRIPE_KEY=handoff:Stripe", note: "The file holds a reference." },
+  { id: "team", label: "Send", icon: FileKey, title: "Send a key through Slack without putting the key in Slack.", copy: "You both install KeyHandoff. Ann sends you her card. Verify it with her, then send back an encrypted file in chat or email. The file opens once. Ann can keep the key.", link: "Send your first key", path: "send-a-key", from: "Ann → Ben    Ann’s card", to: "Ben → Ann    Key for Ann.handoff", note: "Sealed for Ann" },
+  { id: "code", label: "Use", icon: Terminal, title: "Run the project without pasting a key.", copy: "Connect a name in your project to a key in your vault. Check the request before you approve it. Supported programs can use a stand-in. Other programs receive the real value.", link: "Check runtime support", path: "keyhandoff-run", from: "keyhandoff run -- node test.js", to: "STRIPE_KEY   →   Stand-in", note: "Node.js · Stripe test passed" },
+  { id: "agents", label: "Control", icon: Bot, title: "Let AI write your code. You decide when it gets your keys.", copy: "Review the command, folder and keys a coding agent requests through KeyHandoff. Allow one run or grant a verified session temporary access. Check the scope before you agree.", link: "Review program access", path: "allowing-programs", from: "Claude Code · ~/shop", to: "node test.js    ·    STRIPE_KEY", note: "Allowed once" },
+  { id: "replace", label: "Replace", icon: Users, title: "Someone left the team. Time to rotate.", copy: "Remove them from the team, rotate the key at the provider and share the replacement through a folder you already use. Removing someone can’t revoke a key they already received.", link: "Manage a team folder", path: "team-folders", from: "Shop team    Ben · Ann · Lee", to: "New version    Ben · Ann", note: "Lee excluded from the next version" },
 ];
 
 ---
@@ -61,10 +49,11 @@ const INCIDENTS = [
     <meta property="og:description" content={description} />
     <meta property="og:url" content="https://keyhandoff.dev/" />
     <meta name="theme-color" content="#000000" />
-    <style is:inline set:html={APP_CSS}></style>
+    <meta property="og:image" content="https://keyhandoff.dev/keyhandoff.png" />
+    <meta name="twitter:card" content="summary_large_image" />
     <link rel="icon" type="image/png" href="/favicon.png" />
     <link rel="canonical" href="https://keyhandoff.dev/" />
-    <script is:inline>document.documentElement.classList.add("js");</script>
+
   </head>
   <body>
     <div class="glow" aria-hidden="true"></div>
@@ -79,8 +68,8 @@ const INCIDENTS = [
           </div>
         </div>
         <span class="sp"></span>
-        <a class="l hide-s" href="#blind-spot">Why</a>
-        <a class="l hide-s" href="#code">A key&rsquo;s life</a>
+        <a class="l hide-s" href="#blind-spot">How it works</a>
+        <a class="l hide-s" href="#agents">AI agents</a>
         <a class="l" href="#download">Download</a>
         <a class="l" href="/docs/">Docs</a>
         <a class="l hide-s" href="/docs/reference/">Reference</a>
@@ -88,358 +77,65 @@ const INCIDENTS = [
       </div>
     </nav>
 
-    <header class="wrap hero">
-      <div class="hero-copy">
-                <h1 class="hero-title">The open source <br /><span class="pearl-text">secrets manager.</span></h1>
-        <ul class="points" data-points>
-          <li><Icon name="key" size={22} />Catch keys locally and share them sealed.</li>
-          <li><Icon name="terminal" size={22} />Replace secrets in .env with pointers.</li>
-          <li><Icon name="bot" size={22} />Review AI agent requests before they run.</li>
-        </ul>
-        <div class="cta">
-          <a class="btn primary" href="#download"><Icon name="down" />Download</a>
-          <a class="btn secondary" href={GITHUB}>See the code <Icon name="out" /></a>
-        </div>
-        <a class="jobs-link" href="#automations">New in 0.4.5 · Windows Hello, safer teams and Automations <span aria-hidden="true">↓</span></a>
-      </div>
-
-      <!-- The real vault window, drawn with the app's own stylesheet (.kh). It reads
-           as it stands; scripts/hero.ts then has a cursor work it through each
-           bullet: save a key, send one, a program asks, an AI agent asks. -->
-      <div class="hero-app" data-hero-app aria-hidden="true">
-        <div class="kh hero-win">
-          <div class="app">
-            <header class="titlebar">
-              <button class="brand" tabindex="-1"><svg class="logo" viewBox="28 8 64 104" height="22" width="13.5"><path fill-rule="evenodd" fill="currentColor" d="M28 8H92V60H72V78H90V90H72V98H90V112H48V60H28ZM50 24V44H70V24Z" /></svg></button>
-              <span class="name">KeyHandoff</span>
-            </header>
-            <main class="stage">
-              <div class="vault-heading">
-                <svg class="vault-mark" data-hv-shield viewBox="0 0 32 32" width="34" height="34"><defs><linearGradient id="hero-vault-pearl" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ddd5ff" /><stop offset=".4" stop-color="#c4ece6" /><stop offset=".75" stop-color="#f4d4e8" /><stop offset="1" stop-color="#d3cdff" /></linearGradient></defs><path d="M16 3.5 26 7.25v7.6c0 6.4-4.2 11.3-10 13.65C10.2 26.15 6 21.25 6 14.85v-7.6Z" fill="none" stroke="url(#hero-vault-pearl)" stroke-width="1.7" stroke-linejoin="round" /><circle cx="16" cy="14.25" r="2.4" fill="#f2f0fa" /></svg>
-                <div><h1 class="display sm">Your secure keys</h1><p class="lede">4 keys sealed on this machine</p></div>
-              </div>
-              <div class="btn-row vault-actions">
-                <button class="btn primary grow add" data-hv-add tabindex="-1"><Plus size={17} />Add a key</button>
-                <button class="btn secondary grow" data-hv-send tabindex="-1"><Send size={16} />Send a key</button>
-              </div>
-              <div class="tools-row">
-                <button class="quiet" tabindex="-1"><FolderOpen size={15} />Open file</button>
-                <button class="quiet" tabindex="-1"><FileInput size={15} strokeWidth={1.75} />Import .env</button>
-                <button class="quiet" tabindex="-1"><SquareTerminal size={15} strokeWidth={1.75} />Use in code</button>
-              </div>
-              <div class="vault">
-                <div class="search"><Search size={17} /><input type="search" placeholder="Search 4 keys" tabindex="-1" disabled /></div>
-                <div class="key-ledger">
-              <div class="ledger-row fresh"><span class="ledger-key"><KeyRound size={15} /></span><span class="ledger-text"><span class="ledger-name mono">STRIPE_SECRET_KEY</span><span class="ledger-meta">Yours · Kept · api.stripe.com</span></span></div>
-              <div class="ledger-row"><span class="ledger-key"><KeyRound size={15} /></span><span class="ledger-text"><span class="ledger-name mono">OPENAI_API_KEY</span><span class="ledger-meta">Yours · Kept · api.openai.com</span></span></div>
-              <div class="ledger-row"><span class="ledger-key"><KeyRound size={15} /></span><span class="ledger-text"><span class="ledger-name mono">GITHUB_TOKEN</span><span class="ledger-meta">Yours · 12 days left · api.github.com</span></span></div>
-              <div class="ledger-row"><span class="ledger-key"><KeyRound size={15} /></span><span class="ledger-text"><span class="ledger-name mono">DATABASE_URL</span><span class="ledger-meta">From Ann · Kept</span></span></div>
-                </div>
-              </div>
-              <footer class="identity-dock">
-                <button class="pocket-card" tabindex="-1"><IdCard /><span>Share my card<small>.handoff file</small></span><ArrowUpRight size={14} /></button>
-                <strong class="dock-name">Ben</strong>
-                <button class="dock-settings" tabindex="-1"><Settings /></button>
-              </footer>
-            </main>
-            <div class="safe hv hv-copy">
-              <div class="top"><AppIcon name="shield" /><b>Safe Copy</b></div>
-              <div class="safe-body"><div class="safe-stage"><AppPages mark="none" /><h2 class="display">Copy your key</h2><p class="sub">From anywhere · 42s</p></div><div class="below"><ul class="checks"><li class="ok"><Check size={15} />No clipboard apps running</li><li class="ok"><Check size={15} />Nothing has read your clipboard</li><li class="live"><Radio size={15} />Listening for one copy, then it wipes</li></ul></div></div>
-            </div>
-            <div class="safe hv hv-caught">
-              <div class="top"><AppIcon name="shield" /><b>Safe Copy</b></div>
-              <div class="safe-body">
-                <div class="safe-stage"><AppPages mark="check" /><h2 class="display">Caught</h2><p class="sub">Clipboard wiped.</p></div>
-                <div class="below">
-                  <span class="name-in">STRIPE_SECRET_KEY</span>
-                  <div class="keep-buttons"><button tabindex="-1"><AppIcon name="once" />Use once</button><button tabindex="-1"><AppIcon name="calendar" />Keep 30 days</button><button tabindex="-1" data-hv-keep><AppIcon name="forever" />Keep forever</button></div>
-                </div>
-              </div>
-            </div>
-            <div class="safe sealed hv hv-sealed">
-              <div class="top"><AppIcon name="shield" /><b>Send a key</b><span>for Ann</span></div>
-              <div class="safe-body">
-                <div class="safe-stage">
-                  <div class="card-file key-card" data-hv-file><span class="key-card-mark"><IdCard size={30} strokeWidth={1.5} /><KeyRound size={15} strokeWidth={2.2} /></span><span><strong>Key for Ann</strong><small>Key for Ann.handoff</small></span></div>
-                  <h2 class="display">Sealed</h2><p class="sub">Opens once. Only Ann&rsquo;s computer can open it.</p>
-                </div>
-                <div class="below"><button class="btn primary" tabindex="-1" data-hv-copyfile>Copy as text</button><p class="help center">Drag the card into a chat, an email or a folder.</p></div>
-              </div>
-            </div>
-            <div class="sheet hv hv-program">
-              <div class="head"><AppGlyph mark="key" size={52} /><div><span class="lede">A program wants a key</span><h2 class="display md">server.js</h2></div></div>
-              <div class="facts">
-                <div class="fact"><SquareTerminal size={17} strokeWidth={1.75} /><span class="mono">node server.js</span></div>
-                <div class="fact"><FolderOpen size={17} strokeWidth={1.75} /><span class="mono">~/code/shop</span></div>
-                <div class="fact on"><KeyRound size={17} strokeWidth={1.75} /><span>STRIPE_SECRET_KEY</span></div>
-              </div>
-              <p class="help">It gets a stand-in. The real key goes straight to api.stripe.com.</p>
-              <span class="grow-space"></span>
-              <div class="btn-row"><button class="btn secondary" tabindex="-1">Deny</button><button class="btn secondary" tabindex="-1">Allow once</button><button class="btn primary grow" tabindex="-1" data-hv-always>Always allow</button></div>
-            </div>
-            <div class="safe hv hv-hello">
-              <div class="top"><AppIcon name="shield" /><b>Windows Hello</b><span>Lasting access</span></div>
-              <div class="safe-body">
-                <div class="safe-stage">
-                  <AppGlyph base="window" mark="check" size={64} />
-                  <h2 class="display">Confirmed</h2>
-                  <p class="sub">Rechecked command, folder and key.</p>
-                </div>
-                <div class="below">
-                  <ul class="checks">
-                    <li class="ok"><Check size={15} />Verified with Windows Hello</li>
-                    <li class="ok"><Check size={15} />server.js · STRIPE_SECRET_KEY unchanged</li>
-                  </ul>
-                </div>
-              </div>
-            </div>
-            <div class="sheet hv hv-agent">
-              <div class="head"><AppGlyph mark="key" size={52} /><div><span class="lede">Claude Code wants a key</span><h2 class="display md">npm run dev</h2></div></div>
-              <div class="facts">
-                <div class="fact"><SquareTerminal size={17} strokeWidth={1.75} /><span class="mono">npm run dev</span></div>
-                <div class="fact"><FolderOpen size={17} strokeWidth={1.75} /><span class="mono">~/code/shop</span></div>
-                <div class="fact on"><KeyRound size={17} strokeWidth={1.75} /><span>OPENAI_API_KEY</span></div>
-              </div>
-              <p class="help">Nothing runs with your key until you answer.</p>
-              <span class="grow-space"></span>
-              <div class="btn-row"><button class="btn secondary" tabindex="-1">Deny</button><button class="btn secondary" tabindex="-1">Allow once</button><button class="btn primary grow" tabindex="-1" data-hv-session>Allow for 30 minutes</button></div>
-            </div>
+    <main>
+      <header class="wrap hero">
+        <div class="hero-copy">
+          <h1>API keys without<br /><span class="pearl-text">the copy-paste.</span></h1>
+          <p>Keep your secrets on your computer. Send them to teammates. Let your code use them. Decide when AI agents get access.</p>
+          <div class="cta">
+            <a class="btn primary" href="#download"><Icon name="down" />Download KeyHandoff</a>
+            <a class="btn secondary" href="#blind-spot">See how it works <ArrowDown size={16}/></a>
           </div>
+          <small>Free and open source. No account. No server to run.</small>
         </div>
-        <!-- Where a sealed key can go: drag it into a chat or an email, save it to a
-             folder, or copy it as text. The cursor uses a different one each loop. -->
-        <ul class="hv-tray">
-          <li data-hv-to="chat"><MessageSquare size={20} /><span>Teams or Slack</span></li>
-          <li data-hv-to="mail"><Mail size={20} /><span>Email</span></li>
-          <li data-hv-to="folder"><Folder size={20} /><span>A folder</span></li>
-          <li data-hv-to="clip"><Clipboard size={20} /><span>Copy as text</span></li>
-        </ul>
-        <span class="hv-ghost card-file key-card"><span class="key-card-mark"><IdCard size={24} strokeWidth={1.5} /><KeyRound size={12} strokeWidth={2.2} /></span><span><strong>Key for Ann</strong></span></span>
-        <svg class="hv-cursor" viewBox="0 0 16 22" width="26" height="36"><path d="M1 1v17l4.5-4.2 3 6.7 3-1.4-3-6.6H14z" /></svg>
-      </div>
-
-      <ul class="trust">
-        <li><Icon name="offline" size={26} />No servers or accounts</li>
-        <li><Icon name="eyeoff" size={26} />Keys never shown</li>
-        <li><Icon name="book" size={26} />Free, public source</li>
-        <li><Icon name="users" size={26} />Built in public</li>
-      </ul>
-    </header>
-
-    <section class="wrap" id="blind-spot">
-      <h2 class="big-q rv">29 million new secrets turned up in public code in 2025. <br /><span class="pearl-text">Seal yours locally the moment you copy it.</span></h2>
-      <p class="stat-source rv">Source: <a href="https://www.gitguardian.com/state-of-secrets-sprawl-report-2026">GitGuardian, The State of Secrets Sprawl 2026</a></p>
-      <!-- How a key is born safe. The finished picture is there at once: made on
-           Stripe, caught off the clipboard, sealed in the vault, every automatic check
-           ticked. scripts/birth.ts replays it whenever it comes into view: a cursor
-           creates the key, the key is born, Copy, caught, wiped, sealed. -->
-      <div class="birth" data-birth data-born aria-hidden="true">
-        <div class="bt-col">
-          <div class="bt-stripe">
-            <div class="bt-stripe-top"><b>Stripe</b><span>API keys</span><span class="bt-create" data-bt-create><Plus size={14} />Create secret key</span></div>
-            <span class="bt-label">Secret key</span>
-            <div class="bt-field"><code data-bt-val>sk_live_51Nq8vTz<span>••••••••••••</span></code><span class="bt-copy" data-bt-copy><Clipboard size={14} />Copy</span></div>
-          </div>
-        </div>
-        <span class="born-at" data-born-at></span>
-        <div class="kh bt-win">
-          <div class="app">
-            <header class="titlebar"><span class="brand"><svg class="logo" viewBox="28 8 64 104" height="22" width="13.5"><path fill-rule="evenodd" fill="currentColor" d="M28 8H92V60H72V78H90V90H72V98H90V112H48V60H28ZM50 24V44H70V24Z" /></svg></span><span class="name">KeyHandoff</span></header>
-            <main class="stage">
-              <div class="vault-heading">
-                <svg class="vault-mark bt-shield" viewBox="0 0 32 32" width="34" height="34"><defs><linearGradient id="bt-vault-pearl" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ddd5ff" /><stop offset=".4" stop-color="#c4ece6" /><stop offset=".75" stop-color="#f4d4e8" /><stop offset="1" stop-color="#d3cdff" /></linearGradient></defs><path d="M16 3.5 26 7.25v7.6c0 6.4-4.2 11.3-10 13.65C10.2 26.15 6 21.25 6 14.85v-7.6Z" fill="none" stroke="url(#bt-vault-pearl)" stroke-width="1.7" stroke-linejoin="round" /><circle cx="16" cy="14.25" r="2.4" fill="#f2f0fa" /></svg>
-                <div><h1 class="display sm">Your secure keys</h1><p class="lede">3 keys sealed on this machine</p></div>
-              </div>
-              <div class="btn-row vault-actions"><button class="btn primary grow" tabindex="-1"><Plus size={17} />Add a key</button><button class="btn secondary grow" tabindex="-1"><Send size={16} />Send a key</button></div>
-              <div class="vault"><div class="search"><Search size={17} /><input type="search" placeholder="Search 3 keys" tabindex="-1" disabled /></div>
-              <div class="key-ledger">
-                <div class="ledger-row fresh bt-new"><span class="ledger-key"><KeyRound size={15} /></span><span class="ledger-text"><span class="ledger-name mono">STRIPE_SECRET_KEY</span></span></div>
-                <div class="ledger-row"><span class="ledger-key"><KeyRound size={15} /></span><span class="ledger-text"><span class="ledger-name mono">OPENAI_API_KEY</span></span></div>
-                <div class="ledger-row"><span class="ledger-key"><KeyRound size={15} /></span><span class="ledger-text"><span class="ledger-name mono">GITHUB_TOKEN</span></span></div>
-              </div></div>
-              <footer class="identity-dock"><button class="pocket-card" tabindex="-1"><IdCard /><span>Share my card<small>.handoff file</small></span><ArrowUpRight size={14} /></button><strong class="dock-name">Ben</strong><button class="dock-settings" tabindex="-1"><Settings /></button></footer>
-            </main>
-            <div class="safe bw bw-listen">
-              <div class="top"><AppIcon name="shield" /><b>Safe Copy</b></div>
-              <div class="safe-body"><div class="safe-stage"><AppPages mark="none" /><h2 class="display">Copy your key</h2><p class="sub">Listening for one copy</p></div>
-                <div class="below"><ul class="checks"><li class="ok"><Check size={15} />No clipboard apps running</li><li class="ok"><Check size={15} />Nothing has read your clipboard</li></ul></div></div>
+        <Journey />
+      </header>
+      <div class="wrap platforms">Windows <span>·</span> macOS <span>·</span> Linux</div>
+      <div class="wrap chapters">
+        {steps.map(({id, label, icon: Glyph, title, copy, path, link, from, to, note}, index) => {
+          const [Source, left, ObjectIcon, Destination, right] = routes[index];
+          return (
+          <section id={id} class="chapter">
+            <div>
+              <div class="eyebrow">0{index+1} / {label}</div>
+              <h2>{title}</h2>
+              <p>{copy}</p>
+              <a href={`/docs/${path}/`}>{link} <span aria-hidden="true">→</span></a>
             </div>
-            <div class="safe bw bw-caught">
-              <div class="top"><AppIcon name="shield" /><b>Safe Copy</b></div>
-              <div class="safe-body"><div class="safe-stage"><AppPages mark="check" /><h2 class="display">Caught</h2><p class="sub">Clipboard wiped.</p></div>
-                <div class="below"><ul class="checks"><li class="ok"><Check size={15} />Gone from clipboard history</li><li class="ok"><Check size={15} />Sealing it in your vault</li></ul></div></div>
+            <div class="example">
+              <div class="bar"><Glyph size={20}/>{label} a key
+                <button class="replay" aria-label={`Replay ${label} animation`} hidden><RotateCcw size={16}/></button>
+              </div>
+              <div class="route" aria-hidden="true">
+                <span><Source/>{left}</span>
+                <div><i><ObjectIcon size={19}/></i></div>
+                <span><Destination/>{right}</span>
+              </div>
+              <code>{from}</code>
+              <ArrowDown class="flow" size={20}/>
+              <code>{to}</code>
+              <div class="result"><Check size={18}/>{note}</div>
             </div>
-          </div>
-        </div>
-        <span class="bt-key"></span>
-        <svg class="gen-cursor bt-cursor" viewBox="0 0 16 22" width="30" height="40"><path d="M1 1v17l4.5-4.2 3 6.7 3-1.4-3-6.6H14z" /></svg>
+          </section>
+          );
+        })}
       </div>
-    </section>
-
-    <section class="wrap" id="code">
-      <h2 class="big-q rv">Give supported programs a stand-in. <br /><span class="pearl-text">Send the real key to Stripe.</span></h2>
-      <!-- Your program holds a stand-in (the hollow key). When it calls Stripe,
-           KeyHandoff swaps the real key in inside the encrypted connection, so only
-           Stripe ever gets it. The page's key docks at KeyHandoff and plays the swap
-           on a loop (keypath.ts scene "use"). -->
-      <div class="scene sc-use2" data-scene="use" data-step="0" aria-hidden="true">
-        <span class="u2-lane"></span>
-        <div class="u2-node u2-prog"><span class="u2-label"><Icon name="terminal" size={18} />Your program</span><span class="u2-slot"><svg class="hollow" viewBox="26 6 68 108" width="34" height="54"><path d="M28 8H92V60H72V78H90V90H72V98H90V112H48V60H28ZM50 24V44H70V24Z" /></svg></span><span class="u2-tag">Stand-in</span></div>
-        <div class="u2-node u2-kh"><span class="u2-ring"><Lock size={20} /></span><span class="u2-label">KeyHandoff</span></div>
-        <div class="u2-node u2-stripe"><span class="u2-label"><Icon name="check" size={18} />Stripe</span><span class="u2-got"></span><span class="u2-tag">Real key</span></div>
-        <svg class="hollow u2-run" viewBox="26 6 68 108" width="34" height="54"><path d="M28 8H92V60H72V78H90V90H72V98H90V112H48V60H28ZM50 24V44H70V24Z" /></svg>
-      </div>
-      <p class="limits"><a href="/docs/keyhandoff-run/">Which programs receive the real key?</a></p>
-    </section>
-
-    <section class="wrap" id="agents">
-      <h2 class="big-q rv">An AI agent asks for the key. <br /><span class="pearl-text">KeyHandoff asks you.</span></h2>
-      <!-- Claude Code's command waits on the Stripe key; KeyHandoff shows its real
-           approval sheet. The page's key docks between them and stays put: the
-           cursor allows this session for 30 minutes and the command finishes
-           (keypath.ts scene "agent"). -->
-      <div class="scene sc-ag" data-scene="agent" data-step="0" aria-hidden="true">
-        <div class="ag-term">
-          <div class="ag-bar"><i></i><i></i><i></i><span>Claude Code</span></div>
-          <div class="ag-body mono">
-            <p class="ag-you">&gt; charge the test customer</p>
-            <p><span class="ag-dot"></span>Bash(node charge.js)</p>
-            <p class="ag-wait">&nbsp;&nbsp;Waiting for KeyHandoff<span class="ag-dots"><i>.</i><i>.</i><i>.</i></span></p>
-            <p class="ag-done"><Check size={15} />&nbsp;Charged $20.00</p>
-          </div>
+      <section class="wrap more" id="built-in">
+        <div id="automations">
+          <h2>Working after hours?</h2>
+          <p>On Windows, review a scheduled PowerShell job and choose the keys it can use while your vault is locked.</p>
+          <a href="/docs/automations/">Set up Automations →</a>
         </div>
-        <span class="ag-dock" data-ag-dock></span>
-        <div class="kh ag-win">
-          <div class="app">
-            <header class="titlebar"><span class="brand"><Logo height={22} /></span><span class="name">KeyHandoff</span></header>
-            <div class="sheet">
-              <div class="head">
-                <AppGlyph base="window" mark="key" />
-                <div><span class="lede">Claude Code wants a key</span><h2 class="display md">charge.js</h2></div>
-              </div>
-              <div class="facts">
-                <div class="fact"><SquareTerminal size={17} strokeWidth={1.75} /><span class="mono">node charge.js</span></div>
-                <div class="fact"><Folder size={17} strokeWidth={1.75} /><span class="mono">~/shop</span></div>
-                <div class="fact on"><KeyRound size={17} strokeWidth={1.75} /><span>STRIPE_SECRET_KEY</span></div>
-              </div>
-              <span class="grow-space"></span>
-              <div class="btn-row">
-                <button class="btn secondary" tabindex="-1">Deny</button>
-                <button class="btn secondary" tabindex="-1">Allow once</button>
-                <button class="btn primary grow ag-allow" tabindex="-1">Allow for 30 minutes</button>
-              </div>
-            </div>
-          </div>
+        <div>
+          <h2>Where does the real key go?</h2>
+          <p>See what the vault protects, when a program receives a real value and what changes if your computer is compromised.</p>
+          <a href="/docs/limits/">Read the security limits →</a>
         </div>
-        <svg class="gen-cursor ag-cursor" viewBox="0 0 16 22" width="30" height="40"><path d="M1 1v17l4.5-4.2 3 6.7 3-1.4-3-6.6H14z" /></svg>
-      </div>
-      <p class="limits">Scoped to the verified session, folder and keys (or one command) — never a lasting grant. <a href="/docs/keyhandoff-run/">Agent sessions and Windows --repeat</a></p>
-    </section>
-
-    <section class="wrap" id="team">
-      <h2 class="big-q rv">Seal a key into their card. <br /><span class="pearl-text">Only their computer can open it.</span></h2>
-      <!-- Ben packs the page's key into Ann's KeyHandoff card, tosses the card
-           across a chat, an email or a folder, and Ann's KeyHandoff opens it and
-           the key pops back out (keypath.ts scene "share"). -->
-      <div class="scene sc-sh" data-scene="share" data-step="0" aria-hidden="true">
-        <div class="sh-side">
-          <span class="sh-who"><span class="sh-face">B</span>Ben</span>
-          <div class="kh sh-win sh-ben">
-            <div class="app">
-              <header class="titlebar"><span class="brand"><Logo height={22} /></span><span class="name">KeyHandoff</span></header>
-              <div class="safe sealed">
-                <div class="top"><AppIcon name="shield" /><b>Send a key</b><span>for Ann</span></div>
-                <div class="safe-body">
-                  <div class="safe-stage">
-                    <div class="card-file key-card sh-card"><span class="key-card-mark"><IdCard size={30} strokeWidth={1.5} /><KeyRound size={15} strokeWidth={2.2} /></span><span><strong>Key for Ann</strong><small>Key for Ann.handoff</small></span></div>
-                    <h2 class="display">Sealed</h2><p class="sub">Opens once. Only Ann&rsquo;s computer can open it.</p>
-                  </div>
-                  <div class="below"><button class="btn primary" tabindex="-1">Copy as text</button></div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-        <div class="sh-mid">
-          <svg class="sh-arc" viewBox="0 0 200 80" preserveAspectRatio="none"><path d="M4 70C60 4 140 4 196 70" /></svg>
-          <span class="sh-ways"><MessageSquare size={20} /><Mail size={20} /><Folder size={20} /></span>
-        </div>
-        <div class="sh-side">
-          <span class="sh-who"><span class="sh-face ann">A</span>Ann</span>
-          <div class="kh sh-win sh-ann">
-            <div class="app">
-              <header class="titlebar"><span class="brand"><Logo height={22} /></span><span class="name">KeyHandoff</span></header>
-              <div class="sheet">
-                <div class="head">
-                  <AppGlyph mark="check" />
-                  <div><span class="lede">Ben sent you a key</span><h2 class="display md">STRIPE_SECRET_KEY</h2></div>
-                </div>
-                <div class="keep-block"><div class="keep-buttons">
-                  <button tabindex="-1"><AppIcon name="once" />Use once</button>
-                  <button tabindex="-1"><AppIcon name="calendar" />Keep 30 days</button>
-                  <button class="pick" tabindex="-1"><AppIcon name="forever" />Keep forever</button>
-                </div></div>
-                <p class="help sh-durable">Committed locally · one-time lock destroyed.</p>
-                <span class="grow-space"></span>
-                <button class="btn primary" tabindex="-1">Done</button>
-              </div>
-              <div class="sh-land"><div class="card-file key-card sh-landed"><span class="key-card-mark"><IdCard size={30} strokeWidth={1.5} /><KeyRound size={15} strokeWidth={2.2} /></span><span><strong>Key for Ann</strong><small>Key for Ann.handoff</small></span></div></div>
-            </div>
-          </div>
-        </div>
-        <div class="kh sh-fly"><div class="card-file key-card"><span class="key-card-mark"><IdCard size={30} strokeWidth={1.5} /><KeyRound size={15} strokeWidth={2.2} /></span><span><strong>Key for Ann</strong><small>Key for Ann.handoff</small></span></div></div>
-      </div>
-      <p class="limits">Crash-safe receipts, persistent card locks and folder teams that pause publishing after a restore. <a href="/docs/teams/">Teams</a> · <a href="/docs/team-folders/">Team folders</a></p>
-    </section>
-
-    <section id="automations" class="wrap jobs">
-      <div class="jobs-copy">
-        <span class="eyebrow"><Icon name="terminal" />Windows Automations &amp; Hello</span>
-        <h2>Approve tonight’s job <span class="pearl-text">before you lock up.</span></h2>
-        <p>Inspect the script, folder and keys without starting a run. Confirm lasting access with Windows Hello, grant locked-vault access separately, and revoke either anytime without changing the schedule.</p>
-        <a class="btn secondary" href="/docs/automations/">Set up a scheduled job <Icon name="right" /></a>
-      </div>
-      <div class="jobs-story" data-jobs-story>
-        <div class="jobs-top"><span><Icon name="terminal" size={18} /> Nightly report</span><small>Example</small></div>
-        <ol>
-          <li><time>17:30</time><div><b>Review &amp; confirm with Windows Hello</b><p>Check report.ps1 and its reporting key without running it. Confirm lasting access with Windows Hello (or your passphrase when unavailable). PowerShell receives the real value.</p></div></li>
-          <li><time>02:00</time><div><b>Run while locked</b><p>Stay signed in and keep KeyHandoff open. Unlock once after restarting.</p></div></li>
-          <li><time>08:15</time><div><b>Check Activity</b><p>See the key request, approval and exit result separately. Check your inbox to confirm delivery.</p></div></li>
-        </ol>
-        <a href="/docs/activity/">Read the Activity guide <span aria-hidden="true">→</span></a>
-      </div>
-    </section>
-
-    <section class="wrap" id="built-in">
-      <div class="head center rv">
-        <span class="eyebrow"><Icon name="shield" />Built in, everywhere</span>
-        <h2>It feels simple to use, but there&rsquo;s serious security underneath.</h2>
-      </div>
-      <div class="cutaway rv scene sc-locked" data-scene="locked" data-step="0">
-        <div class="stack" aria-hidden="true">
-          <div class="layer l-lock"><div class="plate"><Icon name="lock" size={64} /><span>Vault lock</span></div></div>
-          <div class="layer l-core"><div class="plate">
-            <span class="plate-name">Rust core</span>
-            <code>Dialpad &nbsp;&nbsp;9f2c 0a71 e3b8 44d0</code>
-            <code>Stripe &nbsp;&nbsp;&nbsp;c41e 77b2 0d9a f316</code>
-            <code>OpenAI &nbsp;&nbsp;&nbsp;5be0 a3f9 12c7 8e4d</code>
-          </div></div>
-          <div class="beam"><span>Dialpad</span><span>Stripe</span><span>OpenAI</span></div>
-          <div class="layer l-screen"><div class="plate"><img src="/shots/home.png" width="800" height="1200" loading="lazy" alt="" /><span class="locked-chip"><Icon name="lock" size={16} />Locked</span></div></div>
-        </div>
-        <div class="callouts">
-          <div class="callout c-screen"><b>What you see</b><p>The window only ever gets a key&rsquo;s name, so there&rsquo;s nothing on screen for anyone to read over your shoulder.</p></div>
-          <div class="callout c-core"><b>The Rust core</b><p>The real values stay down here, encrypted, and never reach the screen. One-time receipts commit through an encrypted local log before the lock is destroyed.</p></div>
-          <div class="callout c-lock"><b>The lock</b><p>It locks when your computer sleeps or your screen locks, and opens with your passphrase or a Linux TPM PIN. On Windows, lasting approvals confirm with Windows Hello.</p></div>
-        </div>
-      </div>
-      <p class="limits rv"><a href="/docs/limits/">Read exactly what KeyHandoff protects</a></p>
-    </section>
-
-    <section class="wrap end rv" id="download" data-release-tag={release?.tag}>
+      </section>
+    <section class="wrap end" id="download" data-release-tag={release?.tag}>
       <span class="tile lg" data-home><Logo height={42} /></span>
-      <h2>Safe secrets should be free. <br /><span class="pearl-text">So we made them free.</span></h2>
-      <p class="sub">Bring your existing projects. Import .env files, keep the keys you already use and review each program’s access.</p>
+      <h2>Start with <span class="pearl-text">one key.</span></h2>
+      <p class="sub">Download KeyHandoff and try a test key with your first project. Free and open source.</p>
       {release ? (
         <>
           <p class="release-meta">Version {release.version} · <time datetime={release.date}>{release.date}</time> · x86-64{release.packages.some((p) => p.id === "mac") ? " · Apple silicon" : ""}</p>
@@ -480,10 +176,11 @@ const INCIDENTS = [
       )}
     </section>
 
+    </main>
     <footer class="wrap">
       <div class="foot-brand">
         <a class="brand" href="/"><Logo height={30} />KeyHandoff</a>
-        <p>API keys, hands off. No servers, no accounts.</p>
+        <p>API keys without the copy-paste.</p>
         <a class="made-by" href={MAKER}>made by <StrangeGlyph /> strange systems</a>
       </div>
       {FOOTER.map((col) => (
@@ -499,31 +196,21 @@ const INCIDENTS = [
     </footer>
 
     <script>
-      import "../scripts/site.ts";
-      import "../scripts/keypath.ts";
-      import "../scripts/pager.ts";
-      import "../scripts/hero.ts";
-      import "../scripts/birth.ts";
+      const observer = new IntersectionObserver(entries => {
+        for (const entry of entries) if (entry.isIntersecting) {
+          entry.target.classList.add("seen");
+          observer.unobserve(entry.target);
+        }
+      }, {threshold: 0.45});
+      document.querySelectorAll(".example").forEach(el => {
+        const replay = el.querySelector<HTMLButtonElement>(".replay")!;
+        replay.hidden = false;
+        replay.onclick = () => el.getAnimations({subtree:true}).forEach(animation => {
+          animation.currentTime = 0;
+          animation.play();
+        });
+        observer.observe(el);
+      });
     </script>
   </body>
 </html>
-
-<style>
-  .jobs-link, .jobs-story > a { display: inline-flex; gap: .6em; align-items: center; color: inherit; font-size: .94rem; font-weight: 550; text-decoration: underline; text-underline-offset: .3em; }
-  .jobs-link { margin-top: 1.6rem; }
-  .jobs { display: grid; grid-template-columns: 1fr 1fr; gap: clamp(32px, 7vw, 110px); align-items: center; padding-block: clamp(60px, 9vw, 140px); scroll-margin-top: 60px; }
-  .jobs-copy h2 { font-size: clamp(2.25rem, 4vw, 4rem); line-height: 1.04; letter-spacing: -.05em; margin-block: .45em; }
-  .jobs-copy p, .jobs-story p, .upgrade-note { line-height: 1.55; opacity: .8; }
-  .jobs-copy p { margin: 0 0 1.6em; font-size: 1.1rem; }
-  .jobs-story { padding: clamp(20px, 3vw, 42px); border: 1px solid var(--hair-strong); border-radius: 24px; background: var(--raised); }
-  .jobs-top, .jobs-top span { display: flex; gap: 10px; align-items: center; justify-content: space-between; font-weight: 600; }
-  .jobs-top small, .jobs-story time { font: .84rem var(--mono); opacity: .75; }
-  .jobs-story ol { padding: 0; list-style: none; margin: 22px 0 8px; }
-  .jobs-story li { display: grid; grid-template-columns: 4.5em 1fr; align-items: baseline; padding: 1.2em 0 1.2em .8em; margin-left: -.8em; border-top: 1px solid var(--hair); border-left: 2px solid transparent; transition: border-color .4s var(--ease), opacity .4s var(--ease); }
-  .jobs-story.live li:not(.on) { opacity: .62; }
-  .jobs-story.live li.on { border-left-color: var(--accent-ink); }
-  .jobs-story.live li.on time { color: var(--accent-ink); opacity: 1; }
-  .jobs-story p { margin: .35em 0 0; font-size: .96rem; }
-  .upgrade-note { margin: 1.35em auto; max-width: 54ch; font-size: .95rem; }
-  @media (max-width: 800px) { .jobs { grid-template-columns: 1fr; } .jobs-story li { grid-template-columns: 3.8em 1fr; } }
-</style>

@@ -3,6 +3,7 @@
 // Needs ffmpeg and a Chromium (set SHOT_BROWSER if it isn't at /usr/bin/chromium).
 import { spawn, execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
@@ -12,15 +13,15 @@ const DEBUG_PORT = 9334;
 const out = resolve("docs/readme");
 // [file, element, seconds to record, widest crop in page pixels]
 const CLIPS = [
-  ["hero", "#scan", 10.5, 760],
-  ["keep", "#solo-stage", 7.6, 980],
-  ["send", "#duo", 21.8, 880],
-  ["teams", "#circle-stage", 17.6, 860],
+  ["hero", ".journey", 31.2, 650],
+  ["keep", "#blind-spot .example", 4, 640],
+  ["send", "#team .example", 4, 640],
+  ["teams", "#replace .example", 4, 640],
 ];
 
 mkdirSync(out, { recursive: true });
 const temp = mkdtempSync(join(tmpdir(), "keyhandoff-readme-"));
-const site = spawn("python3", ["-m", "http.server", String(SITE_PORT), "-d", resolve("site/dist")], { stdio: "ignore" });
+const site = spawn(process.platform === "win32" ? "python" : "python3", ["-m", "http.server", "--bind", "127.0.0.1", String(SITE_PORT), "-d", resolve("site/dist")], { stdio: "ignore" });
 const chrome = spawn(process.env.SHOT_BROWSER ?? "/usr/bin/chromium",
   ["--headless=new", `--remote-debugging-port=${DEBUG_PORT}`, `--user-data-dir=${join(temp, "profile")}`, "--hide-scrollbars", "about:blank"], { stdio: "ignore" });
 
@@ -50,36 +51,38 @@ try {
   await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
 
   // The banner: the logo and the line, in the site's own fonts and colours.
-  const fonts = resolve("site/public/fonts");
-  writeFileSync(join(temp, "banner.html"), readFileSync(resolve("scripts/readme-media/banner.html"), "utf8").replaceAll("FONTS", `file://${fonts}`));
-  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 400, deviceScaleFactor: 2, mobile: false });
-  await send("Page.navigate", { url: `file://${join(temp, "banner.html")}` });
+  const fonts = resolve("site/node_modules/@fontsource-variable");
+  writeFileSync(join(temp, "banner.html"), readFileSync(resolve("scripts/readme-media/banner.html"), "utf8").replaceAll("FONTS", pathToFileURL(fonts).href));
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 400, deviceScaleFactor: 1, mobile: false });
+  await send("Page.navigate", { url: pathToFileURL(join(temp, "banner.html")).href });
   await wait(1200);
   const banner = await send("Page.captureScreenshot", { format: "png" });
   writeFileSync(join(out, "banner.png"), Buffer.from(banner.data, "base64"));
+  writeFileSync(resolve("site/public/keyhandoff.png"), Buffer.from(banner.data, "base64"));
   await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
 
   for (const [file, selector, seconds, widest] of CLIPS) {
     await send("Page.navigate", { url: `http://127.0.0.1:${SITE_PORT}/` });
-    await wait(1500);
-    await evaluate(`document.querySelector("nav").style.display = "none"`);
-    // Bring the element to the middle of the screen so it fades in, then start its animation over
-    // from the top: the hero by its Replay button, the others by leaving the screen and coming back.
-    const centre = `(() => { const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); window.scrollTo(0, scrollY + r.top - (innerHeight - r.height) / 2); })()`;
-    await evaluate(centre);
-    await wait(2000);
-    if (file === "hero") await evaluate(`document.getElementById("scan-again").click()`);
-    else {
-      await evaluate(`window.scrollTo(0, scrollY + 3 * innerHeight)`);
-      await wait(400);
-      await evaluate(centre);
+    for (let tries = 0; tries < 100; tries++) {
+      if (await evaluate(`!!document.querySelector("${selector}") && document.readyState === "complete"`)) break;
+      await wait(100);
     }
-    // Captures come back blank for a moment after a scroll, so give the page time to paint.
-    await wait(700);
+    if (!await evaluate(`!!document.querySelector("${selector}")`)) throw new Error("Missing " + selector);
+    await evaluate("document.fonts.ready.then(() => true)");
+    await evaluate(`document.querySelector("nav").style.display = "none"`);
+    await evaluate(`document.documentElement.style.scrollBehavior = "auto";
+      document.querySelector("${selector}").scrollIntoView({block:"center"})`);
+    await wait(350);
     const box = await evaluate(`(() => { const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); const w = Math.min(r.width + 48, ${widest}); return { x: r.left + scrollX + (r.width - w) / 2, y: r.top + scrollY - 24, width: w, height: r.height + 48 }; })()`);
     const frames = join(temp, file);
     mkdirSync(frames);
     const list = [];
+    if (file === "hero") {
+      await evaluate(`document.querySelector(".jump").click();
+        document.querySelector(".toggle").click()`);
+    } else {
+      await evaluate(`document.querySelector("${selector}").getAnimations({subtree:true}).forEach(a => a.currentTime = 0)`);
+    }
     const start = Date.now();
     let last = start;
     for (let i = 0; Date.now() - start < seconds * 1000; i++) {
@@ -100,9 +103,11 @@ try {
     console.log(`${file}.gif: ${list.length} frames`);
   }
 } finally {
+  await Promise.race([send("Browser.close"), wait(1500)]);
   socket.close();
-  chrome.kill();
+  await wait(1000);
+  if (chrome.exitCode === null) chrome.kill();
   site.kill();
   await wait(500);
-  rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  rmSync(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 }
