@@ -213,13 +213,14 @@ export const reference: DocReference = {
           badge: "os",
           signature: "(program, command, folder, key, context) → decision",
           question: "How does KeyHandoff know which program is asking for a key?",
-          answer: "KeyHandoff checks the caller and working directory. Lasting approvals are scoped to the command, its arguments, identified files, folder and keys. Background use needs separate approval. Agent requests cannot reuse a lasting grant.",
+          answer: "KeyHandoff checks the caller and working directory. Lasting approvals cover the command, arguments, identified files, folder and keys, and require confirmation (Windows Hello on Windows; vault passphrase elsewhere) with a post-confirmation recheck.",
           blocks: [
             { kind: "table", head: ["", "Linux", "Windows"], rows: [
               ["Process", "`SO_PEERCRED` on the socket", "`GetNamedPipeClientProcessId`"],
               ["Program", "`/proc/<pid>/exe`", "The process image path"],
               ["Folder", "`/proc/<pid>/cwd`", "The current directory in the process's PEB"],
             ] },
+            { kind: "p", text: "Confirming **Always allow** or **Always allow in the background** requires verification on all platforms — **Windows Hello** on Windows (falling back to the vault passphrase only when Hello is unavailable), and the **vault passphrase** on macOS and Linux — and KeyHandoff rechecks the pending request, command and keys after confirmation. Agent requests cannot reuse a lasting grant. Prompts also explain why a previous permission did not match or why an unverified agent asked again, refuse overlapping repeat requests without sharing a pending answer, and rate-limit rapid prompts per process." },
             { kind: "callout", tone: "warn", text: "Another process can invoke the same approved command. Review imported modules and other inputs too. Changing a dependency may change behavior without changing the reviewed script." },
           ],
           code: [
@@ -243,7 +244,7 @@ export const reference: DocReference = {
           fields: [
             { title: "Options", fields: [
               { name: "run --review-background", type: "flag", description: "Review background access without launching the command or releasing keys. Keep the scheduled command unchanged." },
-              { name: "run --repeat", type: "flag", description: "Unreleased (unavailable in 0.4.4). On Windows, use one Python script without flags or extra arguments. In the Claude Desktop Code tab, repeat the full command for each run in the same verified worker and session. In Codex desktop, use the challenge in the original interactive terminal. See [repeat runs](#keyhandoff-run)." },
+              { name: "run --repeat", type: "flag", description: "On Windows, approve a single Python script without flags or extra arguments for 30 minutes under a verified Codex Desktop or Claude Desktop Code worker, pinned to the runner, folder, interpreter, script path and keys. In Claude Desktop, repeat the full command for each run in the same verified worker and session. In Codex desktop, send the fresh challenge in the original interactive terminal. Ordinary shared-host requests stay single-use. See [repeat runs](#keyhandoff-run)." },
               { name: "run --env FILE", type: "path", description: "Read the selected file in addition to inherited pointers. An explicitly named file must be readable. The implicit .env may be absent." },
               { name: "--automations", type: "desktop flag", description: "Open the Automations view for scheduled Windows tasks." },
               { name: "--profile NAME", type: "profile name", default: "default", description: "Use the matching identity and vault. For run, pass the name as the following argument." },
@@ -275,8 +276,9 @@ export const reference: DocReference = {
               ["keyslot-tpm.bin", "The master key sealed in the TPM, when a PIN is set."],
               ["identity.bin", "This computer's signing key."],
               ["pending.bin", "The one-time locks of your cards, until used."],
+              ["receipt-commit.bin", "Encrypted local write-ahead log for crash-safe one-time receipt commits."],
               ["vault.bin", "Kept keys, each sealed again on its own."],
-              ["contacts.bin, teams.bin, approvals.bin", "People, teams and allowed programs."],
+              ["contacts.bin, teams.bin, folder-teams.bin, approvals.bin", "People (including persistent spent card locks and restored-card uncertainty), local teams, team folders (including keeper quarantine state) and allowed programs."],
               ["activity-v1.bin", "Encrypted recent local activity."],
               ["overnight-v1.bin", "Machine-specific locked job permissions, excluded from backups."],
               ["settings.json", "Local preferences and profile metadata."],
@@ -385,7 +387,7 @@ export const reference: DocReference = {
           question: "How do I open a sealed KeyHandoff key in Rust?",
           answer: "keyhandoff-seal's Keyring::open finds the one-time lock a sealed key was made for, verifies it, decrypts it and destroys that lock, returning the payload and the sender's identity. Opening the same file again gives Error::UnknownRequest.",
           blocks: [
-            { kind: "callout", tone: "warn", text: "Save the keyring after every open. If you don't, a restart restores the destroyed lock and the file opens twice." },
+            { kind: "callout", tone: "warn", text: "Save the keyring after every open. If you don't, a restart restores the destroyed lock and the file opens twice. The desktop app commits single, bundle and Nearby receipts through an encrypted local write-ahead log (`receipt-commit.bin`) before persisting the destroyed lock so write failures leave either a retryable handoff or one durable copy." },
           ],
           fields: [
             { title: "Keyring", fields: [

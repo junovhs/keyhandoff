@@ -1,12 +1,13 @@
 // The hero's vault window reads as it stands. Then a cursor works it through each
 // bullet beside it, on a loop: save a key with Safe Copy, send one sealed for Ann
 // (dragged into a chat, an email or a folder, or copied as text),
-// a program asks for a key, an AI agent asks for one. The bullet being shown lights up.
+// a program asks for a key and lasting access confirms with Windows Hello,
+// an AI agent asks for one. The bullet being shown lights up.
 
 type Step = { view?: string; point?: 0 | 1 | 2; click?: string; drop?: true; wait: number; fresh?: boolean; shield?: boolean };
 
 const STEPS: Step[] = [
-  // Save, use and share keys safely.
+  // Catch keys locally and share them sealed.
   { view: "", point: 0, fresh: false, wait: 500 },
   { click: "[data-hv-add]", wait: 900 },
   { view: "copy", wait: 1300 },
@@ -17,11 +18,12 @@ const STEPS: Step[] = [
   { view: "sealed", wait: 900 },
   { drop: true, wait: 2600 },
   { view: "", wait: 900 },
-  // Your programs never hold the real key.
+  // Replace secrets in .env with pointers.
   { view: "program", point: 1, wait: 1500 },
   { click: "[data-hv-always]", wait: 1100 },
+  { view: "hello", wait: 1800 },
   { view: "", wait: 900 },
-  // AI agents have to ask you first.
+  // Review AI agent requests before they run.
   { view: "agent", point: 2, wait: 1700 },
   { click: "[data-hv-session]", wait: 1100 },
   { view: "", wait: 1600 },

@@ -27,6 +27,34 @@ const duo = document.getElementById("duo");
 // An opening line, three steps in Ben's window, two in Ann's, then a closing line.
 if (duo) runFrames(duo, [["intro", 3600], ["0", 2600], ["1", 2400], ["2", 3400], ["3", 2800], ["4", 3000], ["outro", 4000]], "4");
 
+// Quiet timeline highlight for the Windows Automations example while in view.
+const jobsStory = document.querySelector<HTMLElement>("[data-jobs-story]");
+if (jobsStory && !reduced) {
+  const items = [...jobsStory.querySelectorAll<HTMLElement>("ol > li")];
+  if (items.length) {
+    let idx = 0;
+    let timer = 0;
+    const show = (k: number) => items.forEach((li, n) => li.classList.toggle("on", n === k));
+    const tick = () => {
+      idx = (idx + 1) % items.length;
+      show(idx);
+      timer = window.setTimeout(tick, 2800);
+    };
+    new IntersectionObserver(([e]) => {
+      clearTimeout(timer);
+      if (!e.isIntersecting) {
+        jobsStory.classList.remove("live");
+        items.forEach((li) => li.classList.remove("on"));
+        return;
+      }
+      idx = 0;
+      jobsStory.classList.add("live");
+      show(0);
+      timer = window.setTimeout(tick, 2800);
+    }, { threshold: 0.45 }).observe(jobsStory);
+  }
+}
+
 /** Just you's last beat: the cursor clicks the field, then the key's Type button, then KeyHandoff types. */
 function soloTyping(stage: HTMLElement) {
   const cursor = document.getElementById("solo-cursor")!;

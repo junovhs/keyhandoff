@@ -22,7 +22,7 @@ assert.throws(() => verify(fixture.release, fixture.checksums.trim() + "\n" + fi
 const version = read("../src-tauri/Cargo.toml").match(/^version\s*=\s*"([^"]+)"/m)?.[1];
 assert(version && read("../CHANGELOG.md").includes("## [" + version + "]"), "Missing desktop changelog entry");
 assert(read("dist/docs/index.html").includes(version), "Manual version differs from desktop");
-const required = ["automations", "activity", "backup", "import-env", "keyhandoff-run", "install", "reference"];
+const required = ["automations", "activity", "backup", "import-env", "keyhandoff-run", "install", "reference", "teams", "team-folders", "receive", "your-card", "allowing-programs"];
 for (const page of required) assert(existsSync("dist/docs/" + page + "/index.html"), "Missing guide " + page);
 
 const pages = new Map();
@@ -54,4 +54,63 @@ assert(read("../src-tauri/src/run.rs").includes(example) && guide.includes(examp
 for (const page of [guide, reference]) {
   assert(page.includes("worker and session") && page.includes("challenge"), "Explain both Windows repeat modes");
 }
-console.log("Verified desktop version " + version + ", CLI options and internal links on " + pages.size + " pages.");
+// 0.4.5 manual guarantees: Team Welcome identity/review, restored keeper quarantine/reconciliation,
+// crash-safe one-time receipt, persistent spent card locks, and Windows Hello lasting permissions.
+const textOf = route => pages.get(route).html.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
+const teamsDoc = textOf("/docs/teams/");
+assert(
+  teamsDoc.includes("immutable team identity") &&
+  teamsDoc.includes("Keep unlinked") &&
+  teamsDoc.includes("Seal welcome") &&
+  teamsDoc.includes("computer fingerprint"),
+  "Teams manual must cover immutable team identity, legacy relink/unlink, and Welcome review",
+);
+const foldersDoc = textOf("/docs/team-folders/");
+const backupDoc = textOf("/docs/backup/");
+assert(
+  foldersDoc.includes("quarantines keeper folder teams") &&
+  foldersDoc.includes("reconcile") &&
+  foldersDoc.includes("Start a safe new team") &&
+  foldersDoc.includes("Previously disclosed provider credentials still need rotation"),
+  "Team folders manual must cover restored keeper quarantine, reconciliation, and credential rotation",
+);
+assert(
+  backupDoc.includes("quarantines keeper") &&
+  backupDoc.includes("previously disclosed provider credentials still need rotation"),
+  "Backup manual must cover restored keeper quarantine and rotation warning",
+);
+const receiveDoc = textOf("/docs/receive/");
+assert(
+  receiveDoc.includes("write-ahead log") &&
+  receiveDoc.includes("retryable handoff") &&
+  receiveDoc.includes("no silent loss or duplicates"),
+  "Receive manual must cover durable one-time receipts",
+);
+const cardDoc = textOf("/docs/your-card/");
+const sendDoc = textOf("/docs/send-a-key/");
+assert(
+  cardDoc.includes("Spent card locks stay spent") &&
+  cardDoc.includes("Copied cards do not guarantee") &&
+  cardDoc.includes("uncertain"),
+  "Card manual must cover persistent spent locks, copied-card limits, and restored uncertainty",
+);
+assert(
+  sendDoc.includes("Failed sends do not burn card locks"),
+  "Send manual must note failed sends do not burn locks",
+);
+const allowingDoc = textOf("/docs/allowing-programs/");
+const automationsDoc = textOf("/docs/automations/");
+assert(
+  allowingDoc.includes("Windows Hello") &&
+  allowingDoc.includes("rechecks the pending request, command and keys"),
+  "Allowing programs manual must cover Windows Hello lasting permissions and post-confirmation recheck",
+);
+assert(
+  automationsDoc.includes("Windows Hello"),
+  "Automations manual must cover Windows Hello for lasting background permissions",
+);
+assert(
+  !guide.includes("unreleased, unavailable in 0.4.4") && !reference.includes("Unreleased (unavailable in 0.4.4)"),
+  "0.4.5 docs must not mark --repeat as unreleased",
+);
+console.log("Verified desktop version " + version + ", CLI options, 0.4.5 manual guarantees and internal links on " + pages.size + " pages.");

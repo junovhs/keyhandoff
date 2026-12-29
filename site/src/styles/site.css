@@ -87,7 +87,7 @@ h1 code { font-family: var(--font); font-size: 1em; font-weight: 600; letter-spa
 /* hero.ts: the screens a cursor opens over the vault, one at a time. */
 .hero-win .hv { opacity: 0; visibility: hidden; transform: translateY(10px); transition: opacity .3s var(--ease), transform .4s var(--ease), visibility 0s .4s; }
 .hero-app[data-hv="copy"] .hv-copy, .hero-app[data-hv="caught"] .hv-caught, .hero-app[data-hv="sealed"] .hv-sealed,
-.hero-app[data-hv="program"] .hv-program, .hero-app[data-hv="agent"] .hv-agent { opacity: 1; visibility: visible; transform: none; transition-delay: 0s; }
+.hero-app[data-hv="program"] .hv-program, .hero-app[data-hv="hello"] .hv-hello, .hero-app[data-hv="agent"] .hv-agent { opacity: 1; visibility: visible; transform: none; transition-delay: 0s; }
 .hero-win .safe-stage .pages { width: 130px; height: 130px; }
 .hero-win .ledger-row { transition: height .45s var(--ease), opacity .35s var(--ease), background .4s; }
 .hero-win .fresh.hv-hide { height: 0; opacity: 0; overflow: hidden; }
@@ -271,6 +271,8 @@ html:not(.js) .gen-cursor { display: none; }
 .sc-sh.s3:not(.s4) .sh-land .key-card { animation: sh-pop 1s var(--ease) forwards; }
 @keyframes sh-pop { 0% { scale: 1; } 30% { scale: 1.06; box-shadow: 0 0 70px rgba(216, 209, 255, .6); } 100% { scale: 1.5; opacity: 0; } }
 .sc-sh.s3:not(.s4) .sh-ann { box-shadow: 0 40px 120px rgba(0, 0, 0, .7), 0 0 0 1px rgba(216, 209, 255, .5), 0 0 60px rgba(216, 209, 255, .15); transition: box-shadow .6s; }
+.sh-ann .sh-durable { margin: -8px 0 0; opacity: 0; transition: opacity .45s var(--ease) .35s; }
+.sc-sh.s3 .sh-ann .sh-durable { opacity: 1; }
 .kp-key.tucked .kp-spin { opacity: 0; transition: opacity .25s; }
 .kp-key .kp-spin { transition: opacity .35s .1s; }
 @media (max-width: 1000px) {
@@ -283,7 +285,7 @@ html:not(.js) .gen-cursor { display: none; }
   .sh-win .key-card, .sh-land .key-card, .sh-fly .key-card { width: 200px; padding: 12px 14px; }
   .sh-win .key-card strong { font-size: 15px; }
   .kh.sh-ann .display.md { font-size: 19px; }
-  .sh-ann .keep-block { display: none; }
+  .sh-ann .keep-block, .sh-ann .sh-durable { display: none; }
   .sh-side { width: 100%; gap: 8px; }
   .sh-who { font-size: 15px; }
   .sh-ben .safe-stage .display, .sh-ben .safe-stage .sub, .sh-ben .below { display: none; }
