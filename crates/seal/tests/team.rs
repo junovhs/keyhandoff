@@ -115,3 +115,27 @@ fn changed_files_and_old_invites_are_refused() {
     let state = seal_team(&t.ben, t.invite.team_id(), "Platform", 2, &[t.ann.0.clone(), late.0], &[key("Stripe", "sk_test_1")], NOW + WEEK + 2).unwrap();
     assert_eq!(secrets(&state, &late.1), vec![("Stripe".to_string(), b"sk_test_1".to_vec())]);
 }
+
+#[test]
+fn zero_member_state_roundtrips_only_without_keys() {
+    let t = platform();
+    assert_eq!(
+        seal_team(&t.ben, t.invite.team_id(), "Platform", 2, &[], &[key("Stripe", "sk_test_1")], NOW + 120).unwrap_err(),
+        Error::InvalidField
+    );
+
+    let empty = seal_team(&t.ben, t.invite.team_id(), "Platform", 2, &[], &[], NOW + 120).unwrap();
+    let encoded = armor::encode(empty.to_bytes(), "Empty Platform team").unwrap();
+    let Object::TeamState(parsed) = parse_object(&armor::decode(&encoded).unwrap()).unwrap() else {
+        panic!("not a team state")
+    };
+    assert_eq!(parsed.keeper(), t.ben.public());
+    assert_eq!(parsed.version(), 2);
+    assert!(parsed.members().is_empty());
+    assert_eq!(parsed.open(&t.ann.1).unwrap_err(), Error::UnknownRequest);
+
+    let mut tampered = empty.to_bytes().to_vec();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 1;
+    assert_eq!(TeamState::parse(&tampered).unwrap_err(), Error::BadSignature);
+}

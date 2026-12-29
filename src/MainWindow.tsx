@@ -1042,18 +1042,30 @@ function SendSheet({ view, run, start, onEdit, onClose }: { view: View; run: Run
 function FolderTeamRows({ team, run, onPick }: { team: FolderTeamView; run: Run; onPick: () => void }) {
   // The person whose cross was clicked once; a second click removes them.
   const [armed, setArmed] = useState<string | null>(null);
-  const meta = team.waiting
-    ? `Waiting for ${team.keeper} to add you`
-    : team.members.length
-      ? team.members.join(", ")
-      : team.keeping
-        ? "No one yet. People join from invite.handoff in the folder."
-        : `Kept by ${team.keeper}`;
+  // Explicit opt-in member selection for reconciliation: always starts empty (unchecked).
+  const [approved, setApproved] = useState<Record<string, boolean>>({});
+  const [confirmEqual, setConfirmEqual] = useState(false);
+  useEffect(() => {
+    setApproved({});
+    setConfirmEqual(false);
+  }, [team.id, team.observed_version, team.quarantine_status]);
+  const quarantined = team.keeping && team.authority !== "active";
+  const toggleApproved = (id: string) => setApproved((prev) => ({ ...prev, [id]: !prev[id] }));
+  const approvedList = team.reconcile_candidates.filter((c) => !c.missing_membership && approved[c.id]).map((c) => c.id);
+  const meta = quarantined
+    ? "Publishing paused — review before resuming"
+    : team.waiting
+      ? `Waiting for ${team.keeper} to add you`
+      : team.members.length
+        ? team.members.join(", ")
+        : team.keeping
+          ? "No one yet. People join from invite.handoff in the folder."
+          : `Kept by ${team.keeper}`;
   return (
     <>
       <div className="key-row" title={team.folder}>
-        {/* The keeper picks the team to share a key with it; members can't. */}
-        <button className="who contact" disabled={!team.keeping || team.members.length === 0} onClick={onPick}>
+        {/* The keeper picks the team to share a key with it; members and quarantined keepers can't. */}
+        <button className="who contact" disabled={!team.keeping || quarantined || team.members.length === 0} onClick={onPick}>
           <span className="key-ico"><Icon name="users" /></span>
           <span className="who">
             <span className="nm">{team.name}</span>
@@ -1061,6 +1073,78 @@ function FolderTeamRows({ team, run, onPick }: { team: FolderTeamView; run: Run;
           </span>
         </button>
       </div>
+      {quarantined && (
+        <div className="warning">
+          <Icon name="alert" />
+          <div>
+            <b>
+              {team.authority === "restored_quarantined"
+                ? "Restored team paused from publishing"
+                : "Team folder diverged — publishing paused"}
+            </b>
+            {team.quarantine_message && <p>{team.quarantine_message}</p>}
+            {team.rotation_warning && (
+              <p>Previously disclosed provider credentials still need rotation with the provider.</p>
+            )}
+            {team.can_reconcile && team.observed_version !== null && (
+              <div>
+                <p>Select only members who should remain on {team.name} (all unchecked by default):</p>
+                {team.reconcile_candidates.map((c) => (
+                  <label key={c.id} className="meta" style={{ display: "block", margin: "4px 0" }}>
+                    <input
+                      type="checkbox"
+                      disabled={c.missing_membership}
+                      checked={!c.missing_membership && Boolean(approved[c.id])}
+                      onChange={() => toggleApproved(c.id)}
+                    />{" "}
+                    {c.name} <span className="mono">{c.computer}</span>
+                    {c.missing_membership ? " — missing verified membership file (wait for members/ sync or start a safe new team)" : ""}
+                  </label>
+                ))}
+                {team.requires_equal_version_confirm && (
+                  <label className="meta" style={{ display: "block", margin: "6px 0" }}>
+                    <input
+                      type="checkbox"
+                      checked={confirmEqual}
+                      onChange={(e) => setConfirmEqual(e.target.checked)}
+                    />{" "}
+                    I understand v{team.observed_version} matches my backup and cannot prove no offline removal happened elsewhere.
+                  </label>
+                )}
+                <button
+                  className="use always"
+                  disabled={team.requires_equal_version_confirm && !confirmEqual}
+                  onClick={() =>
+                    void run(
+                      api.reconcileFolderTeam(team.id, approvedList, team.observed_version!, confirmEqual),
+                    )
+                  }
+                >
+                  {approvedList.length === 0 ? "Reconcile with 0 members" : "Reconcile and resume"}
+                </button>
+              </div>
+            )}
+            <div style={{ marginTop: 6 }}>
+              <button
+                className="use always"
+                onClick={() => void run(api.retireFolderTeam(team.id))}
+                title="Remove this local team entry without changing folder files, then create a new team in a clean folder."
+              >
+                Start a safe new team / Retire
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {!quarantined && team.pending_publish && team.quarantine_message && (
+        <div className="warning">
+          <Icon name="alert" />
+          <div>
+            <b>Pending folder update</b>
+            <p>{team.quarantine_message}</p>
+          </div>
+        </div>
+      )}
       {team.to_replace.length > 0 && (
         <div className="warning">
           <Icon name="alert" />
@@ -1070,7 +1154,7 @@ function FolderTeamRows({ team, run, onPick }: { team: FolderTeamView; run: Run;
           </div>
         </div>
       )}
-      {team.people.map((p) => (
+      {!quarantined && team.people.map((p) => (
         <div key={p.id} className="key-row">
           <span className="key-ico"><Icon name="user" /></span>
           <span className="who">
@@ -1088,7 +1172,7 @@ function FolderTeamRows({ team, run, onPick }: { team: FolderTeamView; run: Run;
           </button>
         </div>
       ))}
-      {team.asking.map((p) => (
+      {!quarantined && team.asking.map((p) => (
         <div key={p.id} className="key-row">
           <span className="key-ico on"><Icon name="user" /></span>
           <span className="who">

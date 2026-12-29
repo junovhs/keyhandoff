@@ -5,6 +5,7 @@
 //! Secret values live here and in `os`; [`View`] is what the screens get:
 //! names, states and ids only.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,9 +19,9 @@ use keyhandoff_seal::{
 use serde::{Deserialize, Serialize};
 
 use crate::os::{self, Captured, Clip, Peer};
-use crate::folder;
+use crate::folder::{self, FolderObservation};
 use crate::nearby::{self, Nearby, OnObject};
-use crate::store::{Alert, Approval, Overnight, Contact, FolderTeam, Role, RunRecord, Settings, Store, Team, Tripwire};
+use crate::store::{Alert, Approval, Overnight, Contact, FolderTeam, KeeperAuthority, Role, RunRecord, Settings, Store, Team, Tripwire};
 use rand_core::{OsRng, RngCore};
 use crate::vault::{Item, Keep, TeamLink, TeamLinkKind, Vault};
 use zeroize::Zeroizing;
@@ -359,6 +360,17 @@ pub struct ContactView {
     pub nearby: bool,
 }
 
+/// A member offered for explicit opt-in during keeper reconciliation.
+#[derive(Serialize, Debug, Clone, PartialEq)]
+pub struct ReconcileCandidate {
+    pub id: String,
+    pub name: String,
+    pub computer: String,
+    /// True when the folder's state lists this member, but no matching verified
+    /// `Membership` exists in `members/` or the backup.
+    pub missing_membership: bool,
+}
+
 /// A team kept in a shared folder.
 #[derive(Serialize, Debug, Clone, PartialEq)]
 pub struct FolderTeamView {
@@ -378,6 +390,64 @@ pub struct FolderTeamView {
     pub people: Vec<ContactView>,
     /// For the keeper: team keys someone who left still has, to replace with the provider.
     pub to_replace: Vec<String>,
+    /// Keeper publishing state: "active", "restored_quarantined", or "diverged_quarantined".
+    pub authority: String,
+    /// Diagnostic folder state when quarantined (e.g. "unavailable", "conflicting", "equal_version").
+    pub quarantine_status: Option<String>,
+    /// Human-readable explanation when quarantined or awaiting offline publish.
+    pub quarantine_message: Option<String>,
+    /// Whether explicit opt-in reconciliation is permitted for the observed folder state.
+    pub can_reconcile: bool,
+    /// True for `EqualVersion`: requires explicit acknowledgement that offline removals may be hidden.
+    pub requires_equal_version_confirm: bool,
+    /// Version observed in `team.handoff`, passed back to prevent TOCTOU races.
+    pub observed_version: Option<u64>,
+    /// True when an offline removal has not yet been written to `team.handoff`.
+    pub pending_publish: bool,
+    /// Candidates from the folder's state (all unchecked by default in UI).
+    pub reconcile_candidates: Vec<ReconcileCandidate>,
+    /// Show reminder that previously disclosed provider credentials still need rotation.
+    pub rotation_warning: bool,
+}
+
+enum FenceResult {
+    Pass,
+    Unavailable,
+    FlipQuarantine(String),
+}
+
+fn local_member_id_locks(raw: &[Vec<u8>]) -> BTreeSet<([u8; 32], [u8; 32])> {
+    raw.iter()
+        .filter_map(|b| Membership::parse(b).ok())
+        .map(|m| {
+            let member = keyhandoff_seal::Member::from(&m);
+            (*member.identity.as_bytes(), member.lock)
+        })
+        .collect()
+}
+
+fn disk_member_id_locks(state: &keyhandoff_seal::TeamState) -> BTreeSet<([u8; 32], [u8; 32])> {
+    state.members().iter().map(|m| (*m.identity.as_bytes(), m.lock)).collect()
+}
+
+fn find_verified_membership(
+    team_id: [u8; 16],
+    keeper: PublicIdentity,
+    disk_member: &keyhandoff_seal::Member,
+    folder_memberships: &[Membership],
+    local_members_raw: &[Vec<u8>],
+) -> Option<Membership> {
+    let matches = |m: &Membership| {
+        m.team_id() == team_id
+            && m.keeper() == keeper
+            && m.member() == disk_member.identity
+            && keyhandoff_seal::Member::from(m).lock == disk_member.lock
+    };
+    folder_memberships
+        .iter()
+        .find(|m| matches(m))
+        .cloned()
+        .or_else(|| local_members_raw.iter().filter_map(|b| Membership::parse(b).ok()).find(matches))
 }
 
 /// Adding someone nearby.
@@ -581,6 +651,9 @@ impl Handoff {
             interactive_fixture: AtomicBool::new(false),
         });
         handoff.lock().tick()?;
+        if let Err(e) = handoff.lock().read_folders() {
+            handoff.lock().problem = Some(e);
+        }
         if handoff.lock().settings.nearby {
             if let Err(e) = handoff.start_nearby(true) {
                 handoff.lock().problem = Some(e);
@@ -895,6 +968,9 @@ impl Handoff {
         if !folder.is_dir() {
             return Err("Pick a folder the team already shares.".into());
         }
+        if folder::has_team_state_or_conflict(folder) {
+            return Err("That folder already has a team state or conflict copy. Pick a clean folder for a safe new team.".into());
+        }
         let mut core = self.lock();
         let invite = create_invite(&core.identity, &core.settings.name, &name, now(), INVITE_TTL).map_err(|e| e.to_string())?;
         folder::write_invite(folder, &invite)?;
@@ -904,7 +980,16 @@ impl Handoff {
             folder: folder.to_path_buf(),
             keeper: *core.identity.public().as_bytes(),
             keeper_name: core.settings.name.clone(),
-            role: Role::Keeper { members: Vec::new(), declined: Vec::new(), version: 0, keys: Vec::new(), to_replace: Vec::new() },
+            role: Role::Keeper {
+                members: Vec::new(),
+                declined: Vec::new(),
+                version: 0,
+                keys: Vec::new(),
+                to_replace: Vec::new(),
+                authority: KeeperAuthority::Active,
+                pending_publish: false,
+                published_version: None,
+            },
         };
         core.folder_teams.push(team);
         core.save_folder_teams()?;
@@ -951,6 +1036,9 @@ impl Handoff {
         let mut core = self.lock();
         let id = parse_id(key_id)?;
         let index = core.keeping(team_id)?;
+        core.require_active_keeper(index)?;
+        let fence = core.check_keeper_fence(index);
+        core.enforce_fence_or_err(index, fence)?;
         let label = core.vault.items().iter().find(|i| i.id == id).map(|i| i.label.clone()).ok_or("That key is no longer here.")?;
         let name = core.folder_teams[index].name.clone();
         let folder_link = TeamLink {
@@ -958,17 +1046,24 @@ impl Handoff {
             team_id: core.folder_teams[index].id,
             issuer: core.folder_teams[index].keeper,
         };
-        let Role::Keeper { keys, members, .. } = &mut core.folder_teams[index].role else { unreachable!("keeping") };
-        if members.is_empty() {
-            return Err(format!("No one is on {name} yet. Add people when they ask to join."));
-        }
-        if !keys.contains(&id) {
-            keys.push(id);
+        let next_version = match &core.folder_teams[index].role {
+            Role::Keeper { members, version, .. } => {
+                if members.is_empty() {
+                    return Err(format!("No one is on {name} yet. Add people when they ask to join."));
+                }
+                version + 1
+            }
+            _ => unreachable!("keeping"),
+        };
+        if let Role::Keeper { keys, .. } = &mut core.folder_teams[index].role {
+            if !keys.contains(&id) {
+                keys.push(id);
+            }
         }
         core.invalidate_job_key(id)?;
         core.vault.add_team_link(id, folder_link, &name);
         core.store.save_vault(&core.vault)?;
-        core.write_team(index)?;
+        core.write_team_at(index, next_version)?;
         core.notice = Some(format!("{label} is shared with {name}. Everyone on it gets it through the folder."));
         Ok(())
     }
@@ -979,59 +1074,264 @@ impl Handoff {
         let mut core = self.lock();
         let me = core.identity.public();
         let index = core.keeping(team_id)?;
+        core.require_active_keeper(index)?;
+        let fence = core.check_keeper_fence(index);
+        core.enforce_fence_or_err(index, fence)?;
         let team = &core.folder_teams[index];
         let asking = folder::memberships(&team.folder)
             .into_iter()
             .find(|m| hex32(m.member().as_bytes()) == member && m.team_id() == team.id && m.keeper() == me)
             .ok_or("They're no longer asking to join.")?;
-        let Role::Keeper { members, .. } = &mut core.folder_teams[index].role else { unreachable!("keeping") };
-        if !members.iter().any(|m| Membership::parse(m).is_ok_and(|m| m.member() == asking.member())) {
-            members.push(asking.to_bytes().to_vec());
-        }
+        let next_version = match &mut core.folder_teams[index].role {
+            Role::Keeper { members, version, .. } => {
+                if !members.iter().any(|m| Membership::parse(m).is_ok_and(|m| m.member() == asking.member())) {
+                    members.push(asking.to_bytes().to_vec());
+                }
+                *version + 1
+            }
+            _ => unreachable!("keeping"),
+        };
         let name = asking.name().to_string();
-        core.write_team(index)?;
+        core.write_team_at(index, next_version)?;
         core.notice = Some(format!("{name} is on {}.", core.folder_teams[index].name));
         Ok(())
     }
 
-    /// The keeper takes someone off the team: the next version leaves them out,
-    /// and every team key they were given waits to be replaced with the provider.
+    /// The keeper takes someone off the team: the next version leaves them out
+    /// (including a signed 0-member state), and every team key they were given
+    /// waits to be replaced with the provider.
     pub fn remove_from_team(&self, team_id: &str, member: &str) -> Result<(), String> {
         let mut core = self.lock();
         let index = core.keeping(team_id)?;
+        core.require_active_keeper(index)?;
         let identity = parse_identity(member)?;
-        let Role::Keeper { members, declined, keys, to_replace, .. } = &mut core.folder_teams[index].role else { unreachable!("keeping") };
-        let before = members.len();
-        let mut name = String::new();
-        members.retain(|m| match Membership::parse(m) {
-            Ok(m) if *m.member().as_bytes() == identity => {
-                name = m.name().to_string();
-                false
+        let (name, held, target_version) = {
+            let Role::Keeper { members, declined, keys, to_replace, version, pending_publish, published_version, .. } =
+                &mut core.folder_teams[index].role
+            else {
+                unreachable!("keeping")
+            };
+            let before = members.len();
+            let mut name = String::new();
+            members.retain(|m| match Membership::parse(m) {
+                Ok(m) if *m.member().as_bytes() == identity => {
+                    name = m.name().to_string();
+                    false
+                }
+                _ => true,
+            });
+            if members.len() == before {
+                return Err("They're no longer on the team.".into());
             }
-            _ => true,
+            // Their membership stays in the folder; don't offer it again.
+            if !declined.contains(&identity) {
+                declined.push(identity);
+            }
+            for id in keys.iter() {
+                if !to_replace.contains(id) {
+                    to_replace.push(*id);
+                }
+            }
+            // Pin legacy 8d58200 published_version before bumping local version.
+            if published_version.is_none() {
+                *published_version = Some(*version);
+            }
+            *version += 1;
+            *pending_publish = true;
+            (name, keys.len(), *version)
+        };
+        // Persist local removal FIRST so it survives offline restarts.
+        core.save_folder_teams()?;
+        let team_name = core.folder_teams[index].name.clone();
+        let fence = core.check_keeper_fence(index);
+        let offline_note = match fence {
+            FenceResult::Pass => match core.write_team_at(index, target_version) {
+                Ok(()) => None,
+                Err(_) => Some("Saved offline; the folder update will publish when it reconnects."),
+            },
+            FenceResult::Unavailable => Some("Saved offline; the folder update will publish when it reconnects."),
+            FenceResult::FlipQuarantine(msg) => {
+                if let Role::Keeper { authority, .. } = &mut core.folder_teams[index].role {
+                    *authority = KeeperAuthority::DivergedQuarantined;
+                }
+                core.save_folder_teams()?;
+                return Err(format!("{name} was removed locally, but publishing stopped: {msg}"));
+            }
+        };
+        let base_notice = match held {
+            0 => format!("{name} is off {team_name}."),
+            n => format!(
+                "{name} is off {team_name} and gets nothing new. Replace the {n} {} they had with the provider, then click Replace on each.",
+                if n == 1 { "key" } else { "keys" }
+            ),
+        };
+        core.notice = Some(match offline_note {
+            Some(note) => format!("{base_notice} {note}"),
+            None => base_notice,
         });
-        if members.len() == before {
-            return Err("They're no longer on the team.".into());
+        Ok(())
+    }
+
+    /// Reconcile a quarantined keeper team against a single verified `team.handoff`
+    /// observed in its folder. Requires explicit opt-in for every member (empty
+    /// slice publishes a signed 0-member state) and explicit confirmation when
+    /// `disk.version == local.version`.
+    pub fn reconcile_folder_team(
+        &self,
+        team_id: &str,
+        approved_members: &[String],
+        observed_version: u64,
+        confirm_equal_version: bool,
+    ) -> Result<(), String> {
+        let mut core = self.lock();
+        let index = core.keeping(team_id)?;
+        let (local_version, pending_publish, local_members_raw, local_keys, authority) = match &core.folder_teams[index].role {
+            Role::Keeper { version, pending_publish, members, keys, authority, .. } => {
+                (*version, *pending_publish, members.clone(), keys.clone(), *authority)
+            }
+            _ => unreachable!("keeping"),
+        };
+        if authority == KeeperAuthority::Active {
+            return Err("This team does not need reconciliation.".into());
         }
-        // Their membership stays in the folder; don't offer it again.
-        declined.push(identity);
-        for id in keys.iter() {
-            if !to_replace.contains(id) {
-                to_replace.push(*id);
+        let team_name = core.folder_teams[index].name.clone();
+        let team_id_bytes = core.folder_teams[index].id;
+        let keeper_bytes = core.folder_teams[index].keeper;
+        let folder_path = core.folder_teams[index].folder.clone();
+
+        let obs = folder::inspect_keeper_folder(&folder_path, team_id_bytes, keeper_bytes);
+        let disk_state = match obs {
+            FolderObservation::Unavailable => {
+                return Err("The team folder isn't available yet. Wait for it to sync or start a safe new team.".into());
+            }
+            FolderObservation::Conflicting => {
+                return Err("The team folder has conflicting team state files. Start a safe new team in a clean folder.".into());
+            }
+            FolderObservation::Missing => {
+                return Err("team.handoff is missing from the team folder. Absence cannot authorize publishing; start a safe new team.".into());
+            }
+            FolderObservation::Divergent => {
+                return Err("The team folder's team.handoff could not be verified for this team. Start a safe new team.".into());
+            }
+            FolderObservation::Valid(s) => s,
+        };
+        if disk_state.version() != observed_version {
+            return Err("The team folder changed while you were reviewing it. Check the updated state and try again.".into());
+        }
+        let local_id_locks = local_member_id_locks(&local_members_raw);
+        let disk_id_locks = disk_member_id_locks(&disk_state);
+        if disk_state.version() < local_version {
+            return Err("The team folder is behind this computer's last known version (stale). Start a safe new team.".into());
+        }
+        let is_equal = disk_state.version() == local_version;
+        if is_equal {
+            if local_version == 0 || pending_publish || disk_id_locks != local_id_locks {
+                return Err("The team folder diverges from this computer's state. Start a safe new team.".into());
+            }
+            if !confirm_equal_version {
+                return Err("Confirm that no offline removal happened after the backup, or start a safe new team.".into());
             }
         }
-        let held = keys.len();
-        let team = core.folder_teams[index].name.clone();
-        if core.folder_teams[index].role_members() == 0 {
-            // A team with nobody on it has nothing to seal; the next Add writes it.
-            core.save_folder_teams()?;
+
+        // Parse & verify every approved member strictly against disk_state and a verified Membership.
+        let mut approved_ids: BTreeSet<[u8; 32]> = BTreeSet::new();
+        let mut approved_memberships: Vec<Membership> = Vec::new();
+        let available_memberships = folder::memberships(&folder_path);
+        let me = core.identity.public();
+        for member_hex in approved_members {
+            let id = parse_identity(member_hex)?;
+            if !approved_ids.insert(id) {
+                continue;
+            }
+            let dm = disk_state
+                .members()
+                .iter()
+                .find(|m| *m.identity.as_bytes() == id)
+                .ok_or_else(|| "One of the selected members is not in the folder's current team state.".to_string())?;
+            let found = find_verified_membership(team_id_bytes, me, dm, &available_memberships, &local_members_raw)
+                .ok_or_else(|| {
+                    format!(
+                        "Cannot approve {}: no verified membership file matches their team lock. Wait for members/ to sync or start a safe new team.",
+                        dm.name
+                    )
+                })?;
+            approved_memberships.push(found);
+        }
+
+        // Anyone in backup or folder state who is not approved is declined, and keys wait for rotation.
+        let mut excluded: Vec<[u8; 32]> = Vec::new();
+        for m in local_members_raw.iter().filter_map(|b| Membership::parse(b).ok()) {
+            let id = *m.member().as_bytes();
+            if !approved_ids.contains(&id) && !excluded.contains(&id) {
+                excluded.push(id);
+            }
+        }
+        for dm in disk_state.members() {
+            let id = *dm.identity.as_bytes();
+            if !approved_ids.contains(&id) && !excluded.contains(&id) {
+                excluded.push(id);
+            }
+        }
+
+        let next_version = observed_version + 1;
+        let payloads: Vec<Payload> = if approved_memberships.is_empty() {
+            Vec::new()
         } else {
-            core.write_team(index)?;
+            local_keys
+                .iter()
+                .filter_map(|id| {
+                    let item = core.vault.items().iter().find(|i| i.id == *id)?;
+                    Some(Payload { label: item.label.clone(), note: core.settings.name.clone(), secret: core.vault.secret(*id)? })
+                })
+                .collect()
+        };
+        let state = seal_team(&core.identity, team_id_bytes, &team_name, next_version, &approved_memberships, &payloads, now())
+            .map_err(|e| e.to_string())?;
+        // Write signed team.handoff BEFORE setting authority = Active.
+        folder::write_state(&folder_path, &state)?;
+
+        let Role::Keeper { members, declined, keys, to_replace, version, authority, pending_publish, published_version } =
+            &mut core.folder_teams[index].role
+        else {
+            unreachable!("keeping")
+        };
+        *members = approved_memberships.iter().map(|m| m.to_bytes().to_vec()).collect();
+        for id in &excluded {
+            if !declined.contains(id) {
+                declined.push(*id);
+            }
         }
-        core.notice = Some(match held {
-            0 => format!("{name} is off {team}."),
-            n => format!("{name} is off {team} and gets nothing new. Replace the {n} {} they had with the provider, then click Replace on each.", if n == 1 { "key" } else { "keys" }),
+        if !excluded.is_empty() {
+            for k in keys.iter() {
+                if !to_replace.contains(k) {
+                    to_replace.push(*k);
+                }
+            }
+        }
+        *version = next_version;
+        *published_version = Some(next_version);
+        *pending_publish = false;
+        *authority = KeeperAuthority::Active;
+        core.save_folder_teams()?;
+        core.notice = Some(if excluded.is_empty() {
+            format!("{team_name} is reconciled and active again (v{next_version}). Previously disclosed provider credentials still need rotation with the provider if anyone was removed.")
+        } else {
+            format!("{team_name} is reconciled (v{next_version}). Excluded members were declined; replace shared keys with the provider.")
         });
+        Ok(())
+    }
+
+    /// Retire a local keeper team entry without modifying `team.handoff` in the folder.
+    /// Pair with `make_folder_team` in a clean folder to start a safe new team.
+    pub fn retire_folder_team(&self, team_id: &str) -> Result<(), String> {
+        let mut core = self.lock();
+        let index = core.keeping(team_id)?;
+        let name = core.folder_teams[index].name.clone();
+        core.folder_teams.remove(index);
+        core.save_folder_teams()?;
+        core.notice = Some(format!(
+            "Retired {name} on this computer. Its folder files were left untouched. Rotate any previously shared provider credentials and start a new team in a clean folder when ready."
+        ));
         Ok(())
     }
 
@@ -1221,25 +1521,69 @@ impl Handoff {
         core.store.save_vault(&core.vault)?;
         let label = core.vault.items().iter().find(|i| i.id == id).map(|i| i.label.clone()).unwrap_or_default();
         core.jobs.record("Vault", "Key replaced", std::slice::from_ref(&label));
-        for team in &mut core.folder_teams {
-            if let Role::Keeper { to_replace, .. } = &mut team.role {
-                to_replace.retain(|k| *k != id);
+        let mut updated: Vec<String> = Vec::new();
+        let mut skipped: Vec<String> = Vec::new();
+        let mut failed: Vec<String> = Vec::new();
+        for i in 0..core.folder_teams.len() {
+            let (team_name, authority, has_key, has_to_replace, next_version) = match &core.folder_teams[i].role {
+                Role::Keeper { authority, keys, to_replace, version, pending_publish, .. } => {
+                    let next = if *pending_publish { *version } else { *version + 1 };
+                    (core.folder_teams[i].name.clone(), *authority, keys.contains(&id), to_replace.contains(&id), next)
+                }
+                Role::Member { .. } => continue,
+            };
+            if !has_key && !has_to_replace {
+                continue;
             }
-        }
-        let teams: Vec<usize> = (0..core.folder_teams.len())
-            .filter(|&i| matches!(&core.folder_teams[i].role, Role::Keeper { keys, .. } if keys.contains(&id)))
-            .collect();
-        for &i in &teams {
-            core.write_team(i)?;
+            if authority != KeeperAuthority::Active {
+                // Do not publish or clear `to_replace` on a quarantined team.
+                skipped.push(team_name);
+                continue;
+            }
+            if has_key {
+                let fence = core.check_keeper_fence(i);
+                match fence {
+                    FenceResult::Pass => match core.write_team_at(i, next_version) {
+                        Ok(()) => {
+                            if let Role::Keeper { to_replace, .. } = &mut core.folder_teams[i].role {
+                                to_replace.retain(|k| *k != id);
+                            }
+                            let _ = core.save_folder_teams();
+                            updated.push(team_name);
+                        }
+                        Err(_) => failed.push(team_name),
+                    },
+                    FenceResult::Unavailable => failed.push(team_name),
+                    FenceResult::FlipQuarantine(_) => {
+                        if let Role::Keeper { authority, .. } = &mut core.folder_teams[i].role {
+                            *authority = KeeperAuthority::DivergedQuarantined;
+                        }
+                        let _ = core.save_folder_teams();
+                        skipped.push(team_name);
+                    }
+                }
+            } else {
+                if let Role::Keeper { to_replace, .. } = &mut core.folder_teams[i].role {
+                    to_replace.retain(|k| *k != id);
+                }
+                let _ = core.save_folder_teams();
+            }
         }
         core.safe = Safe::Off;
         core.replacing = None;
-        let reach = match teams.as_slice() {
-            [] => String::new(),
-            [i] => format!(" {} gets it through the folder.", core.folder_teams[*i].name),
-            _ => " Your teams get it through their folders.".into(),
-        };
-        core.notice = Some(format!("{label} is replaced. Programs using it get the new key.{reach}"));
+        let mut parts = vec![format!("{label} is replaced. Programs using it get the new key.")];
+        match updated.as_slice() {
+            [] => {}
+            [one] => parts.push(format!("{one} gets it through the folder.")),
+            _ => parts.push("Your active teams get it through their folders.".into()),
+        }
+        if !skipped.is_empty() {
+            parts.push(format!("Skipped quarantined team{}: {} (not published; reconcile or start a safe new team first).", if skipped.len() == 1 { "" } else { "s" }, skipped.join(", ")));
+        }
+        if !failed.is_empty() {
+            parts.push(format!("Could not update team folder{}: {} (waiting for sync).", if failed.len() == 1 { "" } else { "s" }, failed.join(", ")));
+        }
+        core.notice = Some(parts.join(" "));
         Ok(())
     }
 
@@ -2091,35 +2435,150 @@ impl Core {
             .ok_or_else(|| "That team is no longer here.".to_string())
     }
 
-    /// Write the next version of a team you keep into its folder.
-    fn write_team(&mut self, index: usize) -> Result<(), String> {
+    fn require_active_keeper(&self, index: usize) -> Result<(), String> {
+        let Role::Keeper { authority, .. } = &self.folder_teams[index].role else {
+            return Err("Only the team's keeper can change it.".into());
+        };
+        match authority {
+            KeeperAuthority::Active => Ok(()),
+            KeeperAuthority::RestoredQuarantined => Err(
+                "This team was restored from a backup and is quarantined from publishing until you reconcile its membership or start a safe new team.".into(),
+            ),
+            KeeperAuthority::DivergedQuarantined => Err(
+                "This team folder diverged from this computer's state and is quarantined from publishing until you reconcile it or start a safe new team.".into(),
+            ),
+        }
+    }
+
+    fn check_keeper_fence(&self, index: usize) -> FenceResult {
         let team = &self.folder_teams[index];
-        let Role::Keeper { members, version, keys, .. } = &team.role else { return Err("Only the team's keeper can change it.".into()) };
+        let Role::Keeper { version, published_version, .. } = &team.role else {
+            return FenceResult::FlipQuarantine("Only the team's keeper can change it.".into());
+        };
+        let effective_published = published_version.unwrap_or(*version);
+        match folder::inspect_keeper_folder(&team.folder, team.id, team.keeper) {
+            FolderObservation::Unavailable => FenceResult::Unavailable,
+            FolderObservation::Missing if effective_published == 0 => FenceResult::Pass,
+            FolderObservation::Missing => {
+                FenceResult::FlipQuarantine("team.handoff is missing from the team folder.".into())
+            }
+            FolderObservation::Conflicting => {
+                FenceResult::FlipQuarantine("The team folder has conflicting team state files.".into())
+            }
+            FolderObservation::Divergent => {
+                FenceResult::FlipQuarantine("The team folder's team.handoff could not be verified for this team.".into())
+            }
+            FolderObservation::Valid(d) if d.version() == effective_published => FenceResult::Pass,
+            FolderObservation::Valid(d) if d.version() > effective_published => {
+                FenceResult::FlipQuarantine("The team folder has a newer version than this computer last published.".into())
+            }
+            FolderObservation::Valid(_) => {
+                FenceResult::FlipQuarantine("The team folder has an older version than this computer last published.".into())
+            }
+        }
+    }
+
+    fn enforce_fence_or_err(&mut self, index: usize, fence: FenceResult) -> Result<(), String> {
+        match fence {
+            FenceResult::Pass => Ok(()),
+            FenceResult::Unavailable => Err("The team folder isn't available right now. Wait for sync before making changes.".into()),
+            FenceResult::FlipQuarantine(msg) => {
+                if let Role::Keeper { authority, .. } = &mut self.folder_teams[index].role {
+                    *authority = KeeperAuthority::DivergedQuarantined;
+                }
+                self.save_folder_teams()?;
+                Err(msg)
+            }
+        }
+    }
+
+    /// Write version `next` of a team you keep into its folder. Caller must
+    /// have checked `require_active_keeper` and `check_keeper_fence`.
+    fn write_team_at(&mut self, index: usize, next: u64) -> Result<(), String> {
+        let team = &self.folder_teams[index];
+        let Role::Keeper { members, keys, authority, .. } = &team.role else {
+            return Err("Only the team's keeper can change it.".into());
+        };
+        if *authority != KeeperAuthority::Active {
+            return Err("This team is quarantined from publishing.".into());
+        }
         let memberships: Vec<Membership> = members.iter().filter_map(|m| Membership::parse(m).ok()).collect();
-        let next = version + 1;
-        // A key forgotten from the vault since it was shared simply leaves the team.
-        let payloads: Vec<Payload> = keys
-            .iter()
-            .filter_map(|id| {
-                let item = self.vault.items().iter().find(|i| i.id == *id)?;
-                Some(Payload { label: item.label.clone(), note: self.settings.name.clone(), secret: self.vault.secret(*id)? })
-            })
-            .collect();
+        // A 0-member state carries no secret payloads.
+        let payloads: Vec<Payload> = if memberships.is_empty() {
+            Vec::new()
+        } else {
+            // A key forgotten from the vault since it was shared simply leaves the team.
+            keys.iter()
+                .filter_map(|id| {
+                    let item = self.vault.items().iter().find(|i| i.id == *id)?;
+                    Some(Payload { label: item.label.clone(), note: self.settings.name.clone(), secret: self.vault.secret(*id)? })
+                })
+                .collect()
+        };
         let state = seal_team(&self.identity, team.id, &team.name, next, &memberships, &payloads, now()).map_err(|e| e.to_string())?;
         folder::write_state(&team.folder, &state)?;
-        if let Role::Keeper { version, .. } = &mut self.folder_teams[index].role {
+        if let Role::Keeper { version, published_version, pending_publish, .. } = &mut self.folder_teams[index].role {
             *version = next;
+            *published_version = Some(next);
+            *pending_publish = false;
         }
         self.save_folder_teams()
     }
 
-    /// Read newer versions of the teams you joined from their folders. A
-    /// version from anyone but the pinned keeper, or not newer, is ignored.
+    /// Write the next version of a team you keep into its folder.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    fn write_team(&mut self, index: usize) -> Result<(), String> {
+        self.require_active_keeper(index)?;
+        let fence = self.check_keeper_fence(index);
+        self.enforce_fence_or_err(index, fence)?;
+        let next = match &self.folder_teams[index].role {
+            Role::Keeper { version, .. } => *version + 1,
+            _ => return Err("Only the team's keeper can change it.".into()),
+        };
+        self.write_team_at(index, next)
+    }
+
+    /// Read newer versions of the teams you joined from their folders, flush
+    /// pending offline removals for active keepers, and passively quarantine
+    /// active keepers whose folder diverged.
     fn read_folders(&mut self) -> Result<(), String> {
-        let mut changed = false;
+        let mut vault_changed = false;
+        let mut folder_changed = false;
         let mut news = Vec::new();
         let mut removed = Vec::new();
-        for team in &mut self.folder_teams {
+        let len = self.folder_teams.len();
+        for i in 0..len {
+            let is_keeper = matches!(&self.folder_teams[i].role, Role::Keeper { .. });
+            if is_keeper {
+                let (authority, pending_publish, target_version, team_name) = match &self.folder_teams[i].role {
+                    Role::Keeper { authority, pending_publish, version, .. } => {
+                        (*authority, *pending_publish, *version, self.folder_teams[i].name.clone())
+                    }
+                    _ => unreachable!(),
+                };
+                if authority != KeeperAuthority::Active {
+                    continue;
+                }
+                match self.check_keeper_fence(i) {
+                    FenceResult::Pass => {
+                        if pending_publish && self.write_team_at(i, target_version).is_ok() {
+                            news.push(format!("Published pending changes to {team_name}."));
+                            folder_changed = true;
+                        }
+                    }
+                    FenceResult::Unavailable => {}
+                    FenceResult::FlipQuarantine(msg) => {
+                        if let Role::Keeper { authority, .. } = &mut self.folder_teams[i].role {
+                            *authority = KeeperAuthority::DivergedQuarantined;
+                        }
+                        news.push(format!("{team_name} is paused from publishing: {msg}"));
+                        folder_changed = true;
+                    }
+                }
+                continue;
+            }
+            let team = &mut self.folder_teams[i];
             let Role::Member { lock, version, members, keys } = &mut team.role else { continue };
             let Some(state) = folder::state(&team.folder) else { continue };
             if state.team_id() != team.id || *state.keeper().as_bytes() != team.keeper || state.version() <= *version {
@@ -2131,7 +2590,7 @@ impl Core {
                 if *version > 0 {
                     removed.push(team.id);
                     news.push(format!("{} took you off {}. Keys it gave you stay in your keys but won't be updated.", team.keeper_name, team.name));
-                    changed = true;
+                    folder_changed = true;
                 }
                 continue;
             };
@@ -2140,13 +2599,18 @@ impl Core {
             team.name = state.team().to_string();
             let folder_link = TeamLink { kind: TeamLinkKind::FolderTeam, team_id: team.id, issuer: team.keeper };
             news.extend(take_team_keys(&mut self.vault, team.name.as_str(), folder_link, &team.keeper_name, &state.keeper().fingerprint(), keys, payloads, self.settings.keep));
-            changed = true;
+            vault_changed = true;
+            folder_changed = true;
         }
-        if !changed {
+        if !vault_changed && !folder_changed {
             return Ok(());
         }
-        self.folder_teams.retain(|t| !removed.contains(&t.id));
-        self.store.save_vault(&self.vault)?;
+        if !removed.is_empty() {
+            self.folder_teams.retain(|t| !removed.contains(&t.id));
+        }
+        if vault_changed {
+            self.store.save_vault(&self.vault)?;
+        }
         if !news.is_empty() {
             self.notice = Some(news.join(" "));
         }
@@ -2170,12 +2634,22 @@ impl Core {
             waiting: false,
             people: Vec::new(),
             to_replace: Vec::new(),
+            authority: "active".into(),
+            quarantine_status: None,
+            quarantine_message: None,
+            can_reconcile: false,
+            requires_equal_version_confirm: false,
+            observed_version: None,
+            pending_publish: false,
+            reconcile_candidates: Vec::new(),
+            rotation_warning: false,
         };
         match &team.role {
-            Role::Keeper { members, declined, to_replace, .. } => {
+            Role::Keeper { members, declined, to_replace, version, authority, pending_publish, .. } => {
                 let added: Vec<Membership> = members.iter().filter_map(|m| Membership::parse(m).ok()).collect();
-                let asking = folder::memberships(&team.folder)
-                    .into_iter()
+                let available = folder::memberships(&team.folder);
+                let asking = available
+                    .iter()
                     .filter(|m| m.team_id() == team.id && m.keeper() == me)
                     .filter(|m| !added.iter().any(|a| a.member() == m.member()) && !declined.contains(m.member().as_bytes()))
                     .map(|m| ContactView { id: hex32(m.member().as_bytes()), name: m.name().to_string(), computer: m.member().fingerprint(), sends_left: 0, nearby: false })
@@ -2185,7 +2659,89 @@ impl Core {
                     .map(|m| ContactView { id: hex32(m.member().as_bytes()), name: m.name().to_string(), computer: m.member().fingerprint(), sends_left: 0, nearby: false })
                     .collect();
                 let to_replace = self.vault.items().iter().filter(|i| to_replace.contains(&i.id)).map(|i| i.label.clone()).collect();
-                FolderTeamView { keeping: true, members: added.iter().map(|m| m.name().to_string()).collect(), asking, people, to_replace, ..base }
+                let auth_str = match authority {
+                    KeeperAuthority::Active => "active",
+                    KeeperAuthority::RestoredQuarantined => "restored_quarantined",
+                    KeeperAuthority::DivergedQuarantined => "diverged_quarantined",
+                }
+                .to_string();
+                let mut view = FolderTeamView {
+                    keeping: true,
+                    members: added.iter().map(|m| m.name().to_string()).collect(),
+                    asking,
+                    people,
+                    to_replace,
+                    authority: auth_str,
+                    pending_publish: *pending_publish,
+                    ..base
+                };
+                if *authority != KeeperAuthority::Active {
+                    view.rotation_warning = true;
+                    let local_id_locks = local_member_id_locks(members);
+                    match folder::inspect_keeper_folder(&team.folder, team.id, team.keeper) {
+                        FolderObservation::Unavailable => {
+                            view.quarantine_status = Some("unavailable".into());
+                            view.quarantine_message = Some("The team folder isn't available right now. Wait for sync before reconciling, or retire this team and start a safe new team in a clean folder.".into());
+                        }
+                        FolderObservation::Conflicting => {
+                            view.quarantine_status = Some("conflicting".into());
+                            view.quarantine_message = Some("Conflicting team state files were found in the folder. Publishing is blocked; retire this team and start a safe new team in a clean folder.".into());
+                        }
+                        FolderObservation::Missing => {
+                            view.quarantine_status = Some("missing".into());
+                            view.quarantine_message = Some("team.handoff is missing from the team folder. Absence cannot authorize publishing; retire this team and start a safe new team in a clean folder.".into());
+                        }
+                        FolderObservation::Divergent => {
+                            view.quarantine_status = Some("divergent".into());
+                            view.quarantine_message = Some("team.handoff could not be verified for this team. Publishing is blocked; retire this team and start a safe new team in a clean folder.".into());
+                        }
+                        FolderObservation::Valid(d) => {
+                            view.observed_version = Some(d.version());
+                            if d.version() < *version {
+                                view.quarantine_status = Some("stale".into());
+                                view.quarantine_message = Some(format!("The folder holds v{}, older than this computer's v{}. Publishing is blocked; start a safe new team in a clean folder.", d.version(), version));
+                            } else if d.version() == *version {
+                                let disk_id_locks = disk_member_id_locks(&d);
+                                if *version == 0 || *pending_publish || disk_id_locks != local_id_locks {
+                                    view.quarantine_status = Some("divergent".into());
+                                    view.quarantine_message = Some("The folder state diverges from this computer's state. Publishing is blocked; start a safe new team in a clean folder.".into());
+                                } else {
+                                    view.quarantine_status = Some("equal_version".into());
+                                    view.quarantine_message = Some(format!("The folder holds v{}, matching this backup. A matching version cannot prove no offline removal happened elsewhere. Only approve people who should remain, or start a safe new team.", d.version()));
+                                    view.can_reconcile = true;
+                                    view.requires_equal_version_confirm = true;
+                                    view.reconcile_candidates = d
+                                        .members()
+                                        .iter()
+                                        .map(|dm| ReconcileCandidate {
+                                            id: hex32(dm.identity.as_bytes()),
+                                            name: dm.name.clone(),
+                                            computer: dm.identity.fingerprint(),
+                                            missing_membership: find_verified_membership(team.id, me, dm, &available, members).is_none(),
+                                        })
+                                        .collect();
+                                }
+                            } else {
+                                view.quarantine_status = Some("folder_ahead".into());
+                                view.quarantine_message = Some(format!("The folder holds a newer v{} than this backup (v{}). Choose explicitly which listed members should remain; anyone excluded will be declined.", d.version(), version));
+                                view.can_reconcile = true;
+                                view.reconcile_candidates = d
+                                    .members()
+                                    .iter()
+                                    .map(|dm| ReconcileCandidate {
+                                        id: hex32(dm.identity.as_bytes()),
+                                        name: dm.name.clone(),
+                                        computer: dm.identity.fingerprint(),
+                                        missing_membership: find_verified_membership(team.id, me, dm, &available, members).is_none(),
+                                    })
+                                    .collect();
+                            }
+                        }
+                    }
+                } else if *pending_publish {
+                    view.quarantine_message = Some("A removal is saved locally and will publish to the team folder when it reconnects.".into());
+                }
+                view
             }
             Role::Member { version, members, .. } => FolderTeamView { members: members.clone(), waiting: *version == 0, ..base },
         }
@@ -3681,6 +4237,381 @@ mod tests {
             let _ = fs::remove_dir_all(a.data);
         }
         let _ = fs::remove_dir_all(shared);
+    }
+
+    #[test]
+    fn restored_keeper_quarantined_across_restart_and_blocks_publish_and_replacement() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        const PASS: &str = "correct horse battery staple";
+        const NEW_PASS: &str = "a brand new restored passphrase";
+        let (ben_dir, restored_dir, shared, healthy_dir) = (
+            temp("office02-ben"),
+            temp("office02-restored"),
+            temp("office02-shared"),
+            temp("office02-healthy"),
+        );
+        fs::create_dir_all(&shared).unwrap();
+        fs::create_dir_all(&healthy_dir).unwrap();
+        let (ann, priya) = (app("Ann"), app("Priya"));
+
+        let (store, settings, code) = crate::store::Locked::open_in(ben_dir.clone(), "ben").unwrap().set_up(PASS).unwrap();
+        let ben = Handoff::open(store, settings, ben_dir.join("outbox"), fake(), Box::new(|| {})).unwrap();
+        let team = ben.make_folder_team("Platform", &shared).unwrap();
+        ann.handoff.open_path(&shared.join("invite.handoff")).unwrap();
+        ann.handoff.join_team(None).unwrap();
+        let ann_id = ben.view().folder_teams[0].asking[0].id.clone();
+        ben.add_to_team(&team, &ann_id).unwrap();
+        let stripe = hex(&ben.lock().vault.add("Stripe", None, None, &Secret::new(b"sk_test_old".to_vec()), Keep::Forever, now()));
+        let extra = hex(&ben.lock().vault.add("Extra", None, None, &Secret::new(b"sk_test_extra".to_vec()), Keep::Forever, now()));
+        ben.share_with_folder_team(&team, &stripe).unwrap();
+
+        // Take backup while Ann is still on Platform (v2).
+        let _ = ann.handoff.view();
+        assert_eq!(ann.handoff.lock().vault.find("Stripe").is_some(), true, "Ann receives v2 Stripe before removal");
+        let backup = ben.lock().store.backup().unwrap();
+
+        // Sole member Ann is removed -> signed 0-member v3 written to shared folder.
+        ben.remove_from_team(&team, &ann_id).unwrap();
+        let after_remove = folder::state(&shared).unwrap();
+        assert_eq!(after_remove.version(), 3);
+        assert!(after_remove.members().is_empty());
+
+        // Restore the v2 backup into a fresh profile.
+        let (r_store, r_settings) = crate::store::Locked::open_in(restored_dir.clone(), "ben").unwrap().restore(&backup, &code, NEW_PASS).unwrap();
+        let restored = Handoff::open(r_store, r_settings, restored_dir.join("outbox"), fake(), Box::new(|| {})).unwrap();
+        let ft = &restored.view().folder_teams[0];
+        assert_eq!(ft.authority, "restored_quarantined");
+        assert!(ft.rotation_warning);
+        assert_eq!(ft.quarantine_status.as_deref(), Some("folder_ahead"));
+        assert!(ft.can_reconcile);
+        assert!(ft.reconcile_candidates.is_empty(), "v3 has 0 members, so Ann cannot be resurrected");
+
+        // Quarantine persists across normal restart (unlock + open).
+        drop(restored);
+        let (r_store2, r_settings2) = crate::store::Locked::open_in(restored_dir.clone(), "ben").unwrap().unlock(NEW_PASS).unwrap();
+        let restored = Handoff::open(r_store2, r_settings2, restored_dir.join("outbox"), fake(), Box::new(|| {})).unwrap();
+        assert_eq!(restored.view().folder_teams[0].authority, "restored_quarantined");
+
+        // Publishing operations are blocked while quarantined.
+        assert!(restored.share_with_folder_team(&team, &extra).is_err());
+        assert!(restored.remove_from_team(&team, &ann_id).is_err());
+        assert!(restored.add_to_team(&team, &ann_id).is_err());
+        assert_eq!(folder::state(&shared).unwrap().version(), 3, "folder state must not change");
+
+        // Add a healthy active team sharing the same Stripe key.
+        let healthy = restored.make_folder_team("Healthy", &healthy_dir).unwrap();
+        priya.handoff.open_path(&healthy_dir.join("invite.handoff")).unwrap();
+        priya.handoff.join_team(None).unwrap();
+        let priya_id = restored.view().folder_teams.iter().find(|t| t.id == healthy).unwrap().asking[0].id.clone();
+        restored.add_to_team(&healthy, &priya_id).unwrap();
+        restored.share_with_folder_team(&healthy, &stripe).unwrap();
+
+        // keep_replacement updates vault + Healthy, skips quarantined Platform, and summarizes it in notice.
+        restored.replace(&stripe).unwrap();
+        copy(b"sk_test_rotated");
+        restored.keep_replacement().unwrap();
+        let v = restored.view();
+        assert!(v.notice.unwrap().contains("Platform"), "notice must mention skipped quarantined team");
+        assert_eq!(folder::state(&shared).unwrap().version(), 3, "quarantined team must not receive rotated key");
+        let priya_val = {
+            let _ = priya.handoff.view();
+            let core = priya.handoff.lock();
+            let id = core.vault.find("Stripe").unwrap();
+            core.vault.secret(id).unwrap().expose().to_vec()
+        };
+        assert_eq!(priya_val, b"sk_test_rotated", "healthy active team still receives replacement");
+
+        // Former member Ann must receive neither Extra nor the rotated Stripe key.
+        let _ = ann.handoff.view();
+        {
+            let core = ann.handoff.lock();
+            assert!(core.vault.find("Extra").is_none(), "removed member must not receive Extra");
+            let id = core.vault.find("Stripe").unwrap();
+            assert_eq!(core.vault.secret(id).unwrap().expose(), b"sk_test_old", "removed member must not receive rotated key");
+        }
+
+        // Reconciling with 0 members publishes v4 and clears quarantine.
+        restored.reconcile_folder_team(&team, &[], 3, false).unwrap();
+        assert_eq!(folder::state(&shared).unwrap().version(), 4);
+        assert!(folder::state(&shared).unwrap().members().is_empty());
+        assert_eq!(restored.view().folder_teams.iter().find(|t| t.id == team).unwrap().authority, "active");
+
+        for d in [ben_dir, restored_dir, shared, healthy_dir, ann.data, priya.data] {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn zero_member_removal_survives_offline_restart_and_reconnect() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        const PASS: &str = "offline removal passphrase ok";
+        let (ben_dir, shared, offline) = (temp("office02-off-ben"), temp("office02-off-shared"), temp("office02-off-moved"));
+        fs::create_dir_all(&shared).unwrap();
+        let ann = app("Ann");
+
+        let (store, settings, _) = crate::store::Locked::open_in(ben_dir.clone(), "ben").unwrap().set_up(PASS).unwrap();
+        let ben = Handoff::open(store, settings, ben_dir.join("outbox"), fake(), Box::new(|| {})).unwrap();
+        let team = ben.make_folder_team("Solo", &shared).unwrap();
+        ann.handoff.open_path(&shared.join("invite.handoff")).unwrap();
+        ann.handoff.join_team(None).unwrap();
+        let ann_id = ben.view().folder_teams[0].asking[0].id.clone();
+        ben.add_to_team(&team, &ann_id).unwrap();
+        let stripe = hex(&ben.lock().vault.add("Stripe", None, None, &Secret::new(b"sk_test_solo".to_vec()), Keep::Forever, now()));
+        ben.share_with_folder_team(&team, &stripe).unwrap();
+        assert_eq!(ann.handoff.view().keys.len(), 1);
+        assert_eq!(folder::state(&shared).unwrap().version(), 2);
+
+        // Disconnect folder and remove sole member Ann.
+        fs::rename(&shared, &offline).unwrap();
+        ben.remove_from_team(&team, &ann_id).unwrap();
+        let v = ben.view();
+        assert!(v.folder_teams[0].pending_publish);
+        assert_eq!(v.folder_teams[0].authority, "active");
+        assert!(v.folder_teams[0].members.is_empty());
+        assert_eq!(v.folder_teams[0].to_replace, ["Stripe"]);
+        assert!(v.notice.unwrap().to_lowercase().contains("offline"));
+
+        // Restart while still offline: local removal and pending_publish persist.
+        drop(ben);
+        let (store2, settings2) = crate::store::Locked::open_in(ben_dir.clone(), "ben").unwrap().unlock(PASS).unwrap();
+        let ben = Handoff::open(store2, settings2, ben_dir.join("outbox"), fake(), Box::new(|| {})).unwrap();
+        let v2 = ben.view();
+        assert!(v2.folder_teams[0].pending_publish);
+        assert!(v2.folder_teams[0].members.is_empty());
+        assert_eq!(v2.folder_teams[0].to_replace, ["Stripe"]);
+
+        // Reconnect folder: pending 0-member v3 flushes automatically.
+        fs::rename(&offline, &shared).unwrap();
+        let v3 = ben.view();
+        assert!(!v3.folder_teams[0].pending_publish);
+        let state = folder::state(&shared).unwrap();
+        assert_eq!(state.version(), 3);
+        assert!(state.members().is_empty());
+
+        let ann_view = ann.handoff.view();
+        assert!(ann_view.folder_teams.is_empty());
+        assert!(ann_view.notice.unwrap().contains("took you off Solo"));
+
+        for d in [ben_dir, shared, offline, ann.data] {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn conflicting_missing_stale_divergent_unavailable_folders_block_publish_and_reconcile() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let (ben, ann) = (app("Ben"), app("Ann"));
+        let shared = temp("office02-states");
+        let moved = temp("office02-states-moved");
+        fs::create_dir_all(&shared).unwrap();
+        let team = ben.handoff.make_folder_team("Ops", &shared).unwrap();
+        ann.handoff.open_path(&shared.join("invite.handoff")).unwrap();
+        ann.handoff.join_team(None).unwrap();
+        let ann_id = ben.handoff.view().folder_teams[0].asking[0].id.clone();
+        ben.handoff.add_to_team(&team, &ann_id).unwrap();
+        let v1_text = fs::read_to_string(shared.join("team.handoff")).unwrap();
+
+        // Sync conflict sibling file flips active keeper to diverged_quarantined and blocks reconcile.
+        let conflict = shared.join("team (conflicted copy).handoff");
+        fs::write(&conflict, &v1_text).unwrap();
+        let ft = &ben.handoff.view().folder_teams[0];
+        assert_eq!(ft.authority, "diverged_quarantined");
+        assert_eq!(ft.quarantine_status.as_deref(), Some("conflicting"));
+        assert!(!ft.can_reconcile);
+        assert!(ben.handoff.reconcile_folder_team(&team, &[ann_id.clone()], 1, true).is_err());
+        assert!(ben.handoff.remove_from_team(&team, &ann_id).is_err());
+        fs::remove_file(&conflict).unwrap();
+
+        // Missing team.handoff cannot authorize reconcile.
+        fs::remove_file(shared.join("team.handoff")).unwrap();
+        let ft = &ben.handoff.view().folder_teams[0];
+        assert_eq!(ft.quarantine_status.as_deref(), Some("missing"));
+        assert!(!ft.can_reconcile);
+        assert!(ben.handoff.reconcile_folder_team(&team, &[], 0, true).is_err());
+
+        // Unavailable folder cannot authorize reconcile.
+        fs::rename(&shared, &moved).unwrap();
+        let ft = &ben.handoff.view().folder_teams[0];
+        assert_eq!(ft.quarantine_status.as_deref(), Some("unavailable"));
+        assert!(!ft.can_reconcile);
+        assert!(ben.handoff.reconcile_folder_team(&team, &[], 1, true).is_err());
+        fs::rename(&moved, &shared).unwrap();
+
+        // Stale folder (disk v1 < local v2) cannot authorize reconcile.
+        fs::write(shared.join("team.handoff"), &v1_text).unwrap();
+        if let Role::Keeper { version, .. } = &mut ben.handoff.lock().folder_teams[0].role {
+            *version = 2;
+        }
+        let ft = &ben.handoff.view().folder_teams[0];
+        assert_eq!(ft.quarantine_status.as_deref(), Some("stale"));
+        assert!(!ft.can_reconcile);
+        assert!(ben.handoff.reconcile_folder_team(&team, &[ann_id.clone()], 1, true).is_err());
+
+        // Corrupt/divergent team.handoff cannot authorize reconcile.
+        fs::write(shared.join("team.handoff"), "not a valid team state").unwrap();
+        let ft = &ben.handoff.view().folder_teams[0];
+        assert_eq!(ft.quarantine_status.as_deref(), Some("divergent"));
+        assert!(!ft.can_reconcile);
+        assert!(ben.handoff.reconcile_folder_team(&team, &[], 1, true).is_err());
+
+        for d in [ben.data, ann.data, shared, moved] {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn reconcile_equal_version_and_folder_ahead_and_missing_membership() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        const PASS: &str = "reconcile test passphrase";
+        let (ben_dir, r_dir, shared) = (temp("office02-rec-ben"), temp("office02-rec-r"), temp("office02-rec-shared"));
+        fs::create_dir_all(&shared).unwrap();
+        let (ann, priya) = (app("Ann"), app("Priya"));
+
+        let (store, settings, code) = crate::store::Locked::open_in(ben_dir.clone(), "ben").unwrap().set_up(PASS).unwrap();
+        let ben = Handoff::open(store, settings, ben_dir.join("outbox"), fake(), Box::new(|| {})).unwrap();
+        let team = ben.make_folder_team("Core", &shared).unwrap();
+        for who in [&ann, &priya] {
+            who.handoff.open_path(&shared.join("invite.handoff")).unwrap();
+            who.handoff.join_team(None).unwrap();
+        }
+        let asking = ben.view().folder_teams[0].asking.clone();
+        let ann_id = asking.iter().find(|p| p.name == "Ann").unwrap().id.clone();
+        let priya_id = asking.iter().find(|p| p.name == "Priya").unwrap().id.clone();
+        ben.add_to_team(&team, &ann_id).unwrap();
+        let equal_backup = ben.lock().store.backup().unwrap();
+
+        // 1. EqualVersion requires explicit confirm_equal_version and exact observed_version.
+        let (e_store, e_settings) = crate::store::Locked::open_in(r_dir.clone(), "ben").unwrap().restore(&equal_backup, &code, PASS).unwrap();
+        let eq = Handoff::open(e_store, e_settings, r_dir.join("outbox"), fake(), Box::new(|| {})).unwrap();
+        let ft = &eq.view().folder_teams[0];
+        assert_eq!(ft.quarantine_status.as_deref(), Some("equal_version"));
+        assert!(ft.requires_equal_version_confirm);
+        assert!(eq.reconcile_folder_team(&team, &[ann_id.clone()], 1, false).is_err(), "must require equal_version confirmation");
+        assert!(eq.reconcile_folder_team(&team, &[ann_id.clone()], 99, true).is_err(), "must reject TOCTOU version mismatch");
+        eq.reconcile_folder_team(&team, &[ann_id.clone()], 1, true).unwrap();
+        assert_eq!(eq.view().folder_teams[0].authority, "active");
+        assert_eq!(folder::state(&shared).unwrap().version(), 2);
+
+        // 2. FolderAhead with missing members/<fp>.handoff refuses approval of that member.
+        let r_dir2 = temp("office02-rec-r2");
+        eq.add_to_team(&team, &priya_id).unwrap(); // writes v3 with [Ann, Priya]
+        let v_now = folder::state(&shared).unwrap().version();
+        assert_eq!(v_now, 3);
+        let priya_fp = asking.iter().find(|p| p.name == "Priya").unwrap().computer.clone();
+        fs::remove_file(shared.join("members").join(format!("{priya_fp}.handoff"))).unwrap();
+        let (a_store, a_settings) = crate::store::Locked::open_in(r_dir2.clone(), "ben").unwrap().restore(&equal_backup, &code, PASS).unwrap();
+        let ahead = Handoff::open(a_store, a_settings, r_dir2.join("outbox"), fake(), Box::new(|| {})).unwrap();
+        let ft2 = &ahead.view().folder_teams[0];
+        assert_eq!(ft2.quarantine_status.as_deref(), Some("folder_ahead"));
+        assert_eq!(ft2.observed_version, Some(v_now));
+        let priya_cand = ft2.reconcile_candidates.iter().find(|c| c.id == priya_id).expect("Priya is in v3");
+        assert!(priya_cand.missing_membership, "Priya's membership file is missing");
+        assert!(ahead.reconcile_folder_team(&team, &[ann_id.clone(), priya_id.clone()], v_now, false).is_err());
+        // Approving only Ann succeeds cleanly, publishes v4, and declines Priya.
+        ahead.reconcile_folder_team(&team, &[ann_id.clone()], v_now, false).unwrap();
+        assert_eq!(folder::state(&shared).unwrap().version(), v_now + 1);
+        assert_eq!(ahead.view().folder_teams[0].authority, "active");
+
+        // Share a new key after reconciliation: legitimate member Ann receives it, excluded Priya does not.
+        let post = hex(&ahead.lock().vault.add("PostReconcile", None, None, &Secret::new(b"synthetic-post-reconcile".to_vec()), Keep::Forever, now()));
+        ahead.share_with_folder_team(&team, &post).unwrap();
+        let _ = ann.handoff.view();
+        let _ = priya.handoff.view();
+        {
+            let core = ann.handoff.lock();
+            let id = core.vault.find("PostReconcile").expect("Ann must receive post-reconcile key");
+            assert_eq!(core.vault.secret(id).unwrap().expose(), b"synthetic-post-reconcile");
+        }
+        assert!(priya.handoff.lock().vault.find("PostReconcile").is_none(), "excluded Priya must not receive post-reconcile key");
+
+        for d in [ben_dir, r_dir, r_dir2, shared, ann.data, priya.data] {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn retire_folder_team_and_make_folder_team_refuses_occupied_folder() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let (ben, ann) = (app("Ben"), app("Ann"));
+        let (old_shared, clean_shared) = (temp("office02-old"), temp("office02-clean"));
+        fs::create_dir_all(&old_shared).unwrap();
+        fs::create_dir_all(&clean_shared).unwrap();
+
+        let old_team = ben.handoff.make_folder_team("OldTeam", &old_shared).unwrap();
+        ann.handoff.open_path(&old_shared.join("invite.handoff")).unwrap();
+        ann.handoff.join_team(None).unwrap();
+        let ann_id = ben.handoff.view().folder_teams[0].asking[0].id.clone();
+        ben.handoff.add_to_team(&old_team, &ann_id).unwrap();
+        let state_before = fs::read(old_shared.join("team.handoff")).unwrap();
+
+        // Occupied folder is refused for a safe new team.
+        assert!(ben.handoff.make_folder_team("NewTeam", &old_shared).is_err());
+
+        // Retire removes the local entry without modifying team.handoff.
+        ben.handoff.retire_folder_team(&old_team).unwrap();
+        assert!(ben.handoff.view().folder_teams.is_empty());
+        assert_eq!(fs::read(old_shared.join("team.handoff")).unwrap(), state_before);
+
+        // Creating a safe new team in a clean folder succeeds.
+        let new_team = ben.handoff.make_folder_team("NewTeam", &clean_shared).unwrap();
+        assert_eq!(ben.handoff.view().folder_teams.len(), 1);
+        assert_eq!(ben.handoff.view().folder_teams[0].id, new_team);
+
+        for d in [ben.data, ann.data, old_shared, clean_shared] {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn legacy_8d58200_keeper_remove_from_team_does_not_self_quarantine() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let (ben, ann, priya) = (app("Ben"), app("Ann"), app("Priya"));
+        let shared = temp("office02-legacy-shared");
+        let moved = temp("office02-legacy-moved");
+        fs::create_dir_all(&shared).unwrap();
+
+        let team = ben.handoff.make_folder_team("Legacy", &shared).unwrap();
+        for who in [&ann, &priya] {
+            who.handoff.open_path(&shared.join("invite.handoff")).unwrap();
+            who.handoff.join_team(None).unwrap();
+        }
+        let asking = ben.handoff.view().folder_teams[0].asking.clone();
+        let ann_id = asking.iter().find(|p| p.name == "Ann").unwrap().id.clone();
+        let priya_id = asking.iter().find(|p| p.name == "Priya").unwrap().id.clone();
+        ben.handoff.add_to_team(&team, &ann_id).unwrap();
+        ben.handoff.add_to_team(&team, &priya_id).unwrap();
+
+        // Simulate an upgraded 8d58200 keeper with published_version: None.
+        if let Role::Keeper { published_version, .. } = &mut ben.handoff.lock().folder_teams[0].role {
+            *published_version = None;
+        }
+        ben.handoff.remove_from_team(&team, &priya_id).unwrap();
+        let ft = &ben.handoff.view().folder_teams[0];
+        assert_eq!(ft.authority, "active", "online removal must not self-quarantine legacy keeper");
+        assert!(!ft.pending_publish);
+        assert_eq!(folder::state(&shared).unwrap().version(), 3);
+
+        // Repeat offline with published_version: None, then reconnect.
+        if let Role::Keeper { published_version, .. } = &mut ben.handoff.lock().folder_teams[0].role {
+            *published_version = None;
+        }
+        fs::rename(&shared, &moved).unwrap();
+        ben.handoff.remove_from_team(&team, &ann_id).unwrap();
+        let ft = &ben.handoff.view().folder_teams[0];
+        assert_eq!(ft.authority, "active", "offline removal must stay active with pending_publish");
+        assert!(ft.pending_publish);
+
+        fs::rename(&moved, &shared).unwrap();
+        let ft = &ben.handoff.view().folder_teams[0];
+        assert_eq!(ft.authority, "active");
+        assert!(!ft.pending_publish);
+        let final_state = folder::state(&shared).unwrap();
+        assert_eq!(final_state.version(), 4);
+        assert!(final_state.members().is_empty());
+
+        for d in [ben.data, ann.data, priya.data, shared, moved] {
+            let _ = fs::remove_dir_all(d);
+        }
     }
 
     /// With Nearby on, a computer that isn't anyone on your list still shows

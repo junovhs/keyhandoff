@@ -136,6 +136,15 @@ export interface PairingView {
   code: string | null;
 }
 
+/** A member offered for explicit opt-in during keeper reconciliation. */
+export interface ReconcileCandidate {
+  id: string;
+  name: string;
+  computer: string;
+  /** True when no verified membership file matches their team lock. */
+  missing_membership: boolean;
+}
+
 /** A team kept in a folder the team already syncs. */
 export interface FolderTeamView {
   id: string;
@@ -154,6 +163,24 @@ export interface FolderTeamView {
   people: ContactView[];
   /** For the keeper: team keys someone who left still has, to replace with the provider. */
   to_replace: string[];
+  /** Keeper publishing state: "active", "restored_quarantined", or "diverged_quarantined". */
+  authority: "active" | "restored_quarantined" | "diverged_quarantined";
+  /** Diagnostic folder state when quarantined. */
+  quarantine_status: string | null;
+  /** Human-readable explanation when quarantined or awaiting offline publish. */
+  quarantine_message: string | null;
+  /** Whether explicit opt-in reconciliation is allowed for the observed folder state. */
+  can_reconcile: boolean;
+  /** True when disk version equals backup version and needs explicit confirmation. */
+  requires_equal_version_confirm: boolean;
+  /** Observed version of team.handoff (passed back to prevent TOCTOU races). */
+  observed_version: number | null;
+  /** True when a local removal has not yet been written to team.handoff. */
+  pending_publish: boolean;
+  /** Candidates from the folder state (all unchecked by default). */
+  reconcile_candidates: ReconcileCandidate[];
+  /** Show reminder that previously disclosed provider credentials still need rotation. */
+  rotation_warning: boolean;
 }
 
 /** A team invite you opened, waiting for Join. */
@@ -325,6 +352,16 @@ export const api = {
   turnAway: (team: string, member: string) => invoke<void>("turn_away", { team, member }),
   /** Take someone off a team folder you keep; what they had waits to be replaced. */
   removeFromTeam: (team: string, member: string) => invoke<void>("remove_from_team", { team, member }),
+  /** Reconcile a quarantined keeper team against the observed folder version. */
+  reconcileFolderTeam: (team: string, approvedMembers: string[], observedVersion: number, confirmEqualVersion: boolean) =>
+    invoke<void>("reconcile_folder_team", {
+      team,
+      approvedMembers,
+      observedVersion,
+      confirmEqualVersion,
+    }),
+  /** Retire a local keeper team entry without modifying the folder files. */
+  retireFolderTeam: (team: string) => invoke<void>("retire_folder_team", { team }),
   /** Share a saved key with a team folder you keep; members get it through the folder. */
   shareWithFolderTeam: (team: string, key: string) => invoke<void>("share_with_folder_team", { team, key }),
   /** Catch a new value for a key you added, keeping its name and allowed programs. */

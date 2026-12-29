@@ -294,7 +294,7 @@ pub fn seal_team(
 ) -> Result<TeamState, Error> {
     if !wire::valid_text(team, MAX_NAME_BYTES, false)
         || version == 0
-        || members.is_empty()
+        || (members.is_empty() && !keys.is_empty())
         || members.len() > MAX_TEAM_MEMBERS
         || keys.len() > MAX_BUNDLE_KEYS
     {
@@ -392,7 +392,7 @@ impl TeamState {
         let len = r.u8()? as usize;
         let team = r.text(len, MAX_NAME_BYTES, false)?;
         let count = r.u8()? as usize;
-        if count == 0 || count > MAX_TEAM_MEMBERS || version == 0 {
+        if count > MAX_TEAM_MEMBERS || version == 0 {
             return Err(Error::Malformed);
         }
         let mut members: Vec<Member> = Vec::with_capacity(count);

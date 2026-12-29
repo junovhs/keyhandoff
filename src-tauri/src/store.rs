@@ -174,6 +174,15 @@ pub struct FolderTeam {
     pub role: Role,
 }
 
+/// Whether a keeper's local copy is trusted to publish new team versions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KeeperAuthority {
+    #[default]
+    Active,
+    RestoredQuarantined,
+    DivergedQuarantined,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Role {
     /// You keep it: the memberships you added, the people you turned away,
@@ -187,6 +196,14 @@ pub enum Role {
         /// Team keys someone who left still holds, until you replace each one.
         #[serde(default)]
         to_replace: Vec<[u8; 16]>,
+        #[serde(default)]
+        authority: KeeperAuthority,
+        /// True when a local removal has not yet been written to `team.handoff`.
+        #[serde(default)]
+        pending_publish: bool,
+        /// Last version confirmed written to `team.handoff` (defaults to `version` for legacy files).
+        #[serde(default)]
+        published_version: Option<u64>,
     },
     /// You joined: your team lock, the last version you opened, who was on it,
     /// and each team key's name with the vault item that holds your copy.
@@ -197,16 +214,6 @@ pub enum Role {
         #[serde(default)]
         keys: Vec<(String, [u8; 16])>,
     },
-}
-
-impl FolderTeam {
-    /// How many people the keeper has added.
-    pub fn role_members(&self) -> usize {
-        match &self.role {
-            Role::Keeper { members, .. } => members.len(),
-            Role::Member { members, .. } => members.len(),
-        }
-    }
 }
 
 pub struct Store {
@@ -357,7 +364,25 @@ impl Locked {
         if settings.name.is_empty() {
             settings.name = self.settings.name.clone();
         }
-        let files: Vec<&(String, Vec<u8>)> = entries.iter().filter(|(n, _)| n != SETTINGS && n != slots::FILE).collect();
+        let mut files: Vec<(String, Vec<u8>)> = entries
+            .iter()
+            .filter(|(n, _)| n != SETTINGS && n != slots::FILE)
+            .map(|(n, b)| (n.clone(), b.clone()))
+            .collect();
+        // Stamp every restored keeper as quarantined in memory BEFORE writing
+        // folder-teams.bin or keyslots.bin so there is zero unquarantined window.
+        if let Some((_, ft_bytes)) = files.iter_mut().find(|(n, _)| n == FOLDER_TEAMS) {
+            let plain = decrypt_file(&key, FOLDER_TEAMS, ft_bytes)?;
+            let mut folder_teams: Vec<FolderTeam> =
+                serde_json::from_slice(&plain).map_err(|_| "The team folders file is damaged.".to_string())?;
+            for team in &mut folder_teams {
+                if let Role::Keeper { authority, .. } = &mut team.role {
+                    *authority = KeeperAuthority::RestoredQuarantined;
+                }
+            }
+            let json = Zeroizing::new(serde_json::to_vec(&folder_teams).map_err(|e| e.to_string())?);
+            *ft_bytes = encrypt_file(&key, FOLDER_TEAMS, &json)?;
+        }
         // The slots go last: until they exist, the profile still reads as new.
         let written = files
             .iter()
@@ -575,18 +600,7 @@ impl Store {
     }
 
     fn write(&self, name: &str, plain: &[u8]) -> Result<(), String> {
-        let mut nonce = [0u8; 12];
-        OsRng.fill_bytes(&mut nonce);
-        let aad = aad(name);
-        let sealed = self
-            .cipher()
-            .encrypt(Nonce::from_slice(&nonce), Payload { msg: plain, aad: &aad })
-            .map_err(|_| "Could not protect a file.".to_string())?;
-        let mut out = Vec::with_capacity(MAGIC.len() + 1 + nonce.len() + sealed.len());
-        out.extend_from_slice(MAGIC);
-        out.push(VERSION);
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(&sealed);
+        let out = encrypt_file(&self.key, name, plain)?;
         os::write_private(&self.dir.join(name), &out).map_err(|e| e.to_string())
     }
 
@@ -596,17 +610,35 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.to_string()),
         };
-        let damaged = || format!("{name} is damaged or was protected by a different sign-in.");
-        if bytes.len() < 17 || &bytes[..4] != MAGIC || bytes[4] != VERSION {
-            return Err(damaged());
-        }
-        let aad = aad(name);
-        let plain = self
-            .cipher()
-            .decrypt(Nonce::from_slice(&bytes[5..17]), Payload { msg: &bytes[17..], aad: &aad })
-            .map_err(|_| damaged())?;
-        Ok(Some(Zeroizing::new(plain)))
+        decrypt_file(&self.key, name, &bytes).map(Some)
     }
+}
+
+fn encrypt_file(key: &MasterKey, name: &str, plain: &[u8]) -> Result<Vec<u8>, String> {
+    let mut nonce = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce);
+    let aad = aad(name);
+    let sealed = ChaCha20Poly1305::new(Key::from_slice(&key.0[..]))
+        .encrypt(Nonce::from_slice(&nonce), Payload { msg: plain, aad: &aad })
+        .map_err(|_| "Could not protect a file.".to_string())?;
+    let mut out = Vec::with_capacity(MAGIC.len() + 1 + nonce.len() + sealed.len());
+    out.extend_from_slice(MAGIC);
+    out.push(VERSION);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&sealed);
+    Ok(out)
+}
+
+fn decrypt_file(key: &MasterKey, name: &str, bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+    let damaged = || format!("{name} is damaged or was protected by a different sign-in.");
+    if bytes.len() < 17 || &bytes[..4] != MAGIC || bytes[4] != VERSION {
+        return Err(damaged());
+    }
+    let aad = aad(name);
+    let plain = ChaCha20Poly1305::new(Key::from_slice(&key.0[..]))
+        .decrypt(Nonce::from_slice(&bytes[5..17]), Payload { msg: &bytes[17..], aad: &aad })
+        .map_err(|_| damaged())?;
+    Ok(Zeroizing::new(plain))
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {

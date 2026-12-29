@@ -76,6 +76,100 @@ pub fn state(folder: &Path) -> Option<TeamState> {
     }
 }
 
+/// Pure observation of a keeper's shared folder before publishing or reconciling.
+#[derive(Clone, Debug)]
+pub enum FolderObservation {
+    /// Folder is missing, unmounted, or unreadable.
+    Unavailable,
+    /// A sibling conflict copy or second team state for this team exists.
+    Conflicting,
+    /// `team.handoff` is absent from the readable folder.
+    Missing,
+    /// `team.handoff` is unreadable, oversized, corrupted, or for another team/keeper.
+    Divergent,
+    /// A single verified `team.handoff` signed by `keeper` for `team_id`.
+    Valid(TeamState),
+}
+
+fn is_temp_name(name: &str) -> bool {
+    name.starts_with(".keyhandoff-") && name.ends_with(".tmp")
+}
+
+/// Inspect a keeper's folder for availability, sync conflict copies, missing state,
+/// or corrupt/wrong-team `team.handoff` per the OFFICE-02 state machine.
+pub fn inspect_keeper_folder(folder: &Path, team_id: [u8; 16], keeper: [u8; 32]) -> FolderObservation {
+    if !folder.is_dir() {
+        return FolderObservation::Unavailable;
+    }
+    let Ok(entries) = fs::read_dir(folder) else {
+        return FolderObservation::Unavailable;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == STATE || name == INVITE || is_temp_name(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let parsed = read(&path);
+        if matches!(&parsed, Some(Object::TeamState(s)) if s.team_id() == team_id) {
+            return FolderObservation::Conflicting;
+        }
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("team") && (lower.contains("conflict") || lower.contains(".handoff")) {
+            let harmless = match parsed {
+                Some(Object::TeamState(s)) => s.team_id() != team_id,
+                Some(_) => true,
+                None => false,
+            };
+            if !harmless {
+                return FolderObservation::Conflicting;
+            }
+        }
+    }
+
+    let state_path = folder.join(STATE);
+    match fs::metadata(&state_path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return FolderObservation::Missing,
+        Err(_) => return FolderObservation::Divergent,
+    }
+    match read(&state_path) {
+        Some(Object::TeamState(s)) if s.team_id() == team_id && *s.keeper().as_bytes() == keeper => {
+            FolderObservation::Valid(s)
+        }
+        _ => FolderObservation::Divergent,
+    }
+}
+
+/// True if `folder` already holds a `team.handoff`, conflict `team*.handoff`,
+/// or any `TeamState` file. Used by `make_folder_team` so a safe new team starts
+/// in a clean folder without clobbering prior state.
+pub fn has_team_state_or_conflict(folder: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(folder) else { return false };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == INVITE || is_temp_name(&name) {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if name == STATE || (lower.contains("team") && (lower.contains("conflict") || lower.contains(".handoff"))) {
+            return true;
+        }
+        if matches!(read(&entry.path()), Some(Object::TeamState(_))) {
+            return true;
+        }
+    }
+    false
+}
+
 fn read(path: &Path) -> Option<Object> {
     if fs::metadata(path).ok()?.len() > MAX_FILE_BYTES {
         return None;
