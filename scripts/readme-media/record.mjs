@@ -11,13 +11,15 @@ import { setTimeout as wait } from "node:timers/promises";
 const SITE_PORT = 4390;
 const DEBUG_PORT = 9334;
 const out = resolve("docs/readme");
-const FPS = 15;
-// [file, scene (site/src/scripts), first and last second to record]
+const FPS = 12;
+// [file, scene (site/src/scripts), first and last second, page width, pixel ratio, GIF width]
+// A phone-width page follows the action close up; a wide one shows the whole scene.
+// Below zero is the line of light that starts a scene.
 const CLIPS = [
-  ["hero", "handoff", 0, 14.4],
-  ["keep", "keep", 0, 9.4],
-  ["send", "handoff", 3, 11.6],
-  ["teams", "replace", 0, 9.8],
+  ["hero", "handoff", -.9, 13.8, 1440, 1, 800],
+  ["keep", "keep", -.9, 8.8, 1440, 1, 800],
+  ["send", "handoff", 2.4, 13.8, 390, 1.5, 390],
+  ["teams", "replace", -.9, 9.2, 1440, 1, 800],
 ];
 
 mkdirSync(out, { recursive: true });
@@ -60,9 +62,9 @@ try {
   const banner = await send("Page.captureScreenshot", { format: "png" });
   writeFileSync(join(out, "banner.png"), Buffer.from(banner.data, "base64"));
   writeFileSync(resolve("site/public/keyhandoff.png"), Buffer.from(banner.data, "base64"));
-  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
 
-  for (const [file, scene, from, to] of CLIPS) {
+  for (const [file, scene, from, to, pageWidth, ratio, width] of CLIPS) {
+    await send("Emulation.setDeviceMetricsOverride", { width: pageWidth, height: 900, deviceScaleFactor: ratio, mobile: false });
     const selector = `[data-scene=${scene}] .sc-view`;
     await send("Page.navigate", { url: `http://127.0.0.1:${SITE_PORT}/` });
     for (let tries = 0; tries < 100; tries++) {
@@ -71,23 +73,25 @@ try {
     }
     if (!await evaluate(`!!document.querySelector("${selector}")`)) throw new Error("Missing " + selector);
     await evaluate("document.fonts.ready.then(() => true)");
-    await evaluate(`document.querySelector("nav").style.display = "none"`);
+    await evaluate(`document.head.insertAdjacentHTML("beforeend", "<style>nav, .sc-pause { display: none !important } * { transition: none !important }</style>")`);
     await evaluate(`document.documentElement.style.scrollBehavior = "auto";
       document.querySelector("${selector}").scrollIntoView({block:"center"})`);
     await wait(350);
-    const box = await evaluate(`(() => { const r = document.querySelector("${selector}").getBoundingClientRect(); return { x: r.left + scrollX, y: r.top + scrollY - 16, width: r.width, height: r.height + 32 }; })()`);
+    // The scene and the beats above it.
+    const box = await evaluate(`(() => { const r = document.querySelector("${selector}").getBoundingClientRect(), top = document.querySelector("[data-scene=${scene}] .sc-beats").getBoundingClientRect().top, pad = Math.min(24, r.left); return { x: r.left + scrollX - pad, y: top + scrollY - 16, width: r.width + pad * 2, height: r.bottom - top + 32 }; })()`);
     const frames = join(temp, file);
     mkdirSync(frames);
     // Every frame of a scene is a function of time, so step through it exactly.
+    // The buttons' idle shimmer is held still: it repaints every frame and doubles the file.
     const total = Math.round((to - from) * FPS);
-    for (let i = 0; i < total; i++) {
-      await evaluate(`seekScene["${scene}"](${from + i / FPS})`);
-      const { data } = await send("Page.captureScreenshot", { format: "jpeg", quality: 92, clip: { ...box, scale: 1 }, captureBeyondViewport: false });
-      writeFileSync(join(frames, `${String(i).padStart(5, "0")}.jpg`), Buffer.from(data, "base64"));
+    for (let i = 0; i <= total; i++) {
+      await evaluate(`seekScene["${scene}"](${from + i / FPS});
+        document.getAnimations().forEach((a) => { a.pause(); a.currentTime = 0; }); true`);
+      const { data } = await send("Page.captureScreenshot", { format: "png", clip: { ...box, scale: 1 }, captureBeyondViewport: false });
+      writeFileSync(join(frames, `${String(i).padStart(5, "0")}.png`), Buffer.from(data, "base64"));
     }
-    const width = Math.min(800, Math.round(box.width));
-    execFileSync("ffmpeg", ["-y", "-loglevel", "error", "-framerate", String(FPS), "-i", join(frames, "%05d.jpg"),
-      "-vf", `scale=${width}:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=128:stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle`,
+    execFileSync("ffmpeg", ["-y", "-loglevel", "error", "-framerate", String(FPS), "-i", join(frames, "%05d.png"),
+      "-vf", `tpad=stop_mode=clone:stop_duration=1.5,scale=${width}:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=192:stats_mode=full[p];[b][p]paletteuse=dither=none:diff_mode=rectangle`,
       join(out, `${file}.gif`)]);
     console.log(`${file}.gif: ${total} frames`);
   }

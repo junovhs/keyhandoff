@@ -31,7 +31,7 @@ KeyHandoff is a free, open-source API key manager for Windows, macOS and Linux. 
 **No account. No server to run.** Start with a test key in your own project. [Import a .env file](https://keyhandoff.dev/docs/import-env/) and replace plaintext keys with references, then [run your code](https://keyhandoff.dev/docs/keyhandoff-run/).
 
 <p align="center">
-  <a href="https://keyhandoff.dev/"><img src="docs/readme/hero.gif" alt="Ben saves a Stripe test key and sends an encrypted file to Ann. Ann approves a Node test run requested by Claude Code." width="560"></a>
+  <a href="https://keyhandoff.dev/"><img src="docs/readme/hero.gif" alt="Ben seals a Stripe key for Ann in KeyHandoff and drops it into Slack. Slack only holds encrypted bytes. Ann opens it and keeps the key." width="800"></a>
 </p>
 
 > [!NOTE]
@@ -39,7 +39,7 @@ KeyHandoff is a free, open-source API key manager for Windows, macOS and Linux. 
 
 ## Keep a key
 
-<img src="docs/readme/keep.gif" alt="A .env value becomes a handoff:Stripe reference." width="560">
+<img src="docs/readme/keep.gif" alt="KeyHandoff imports a .env file. Three keys move into the vault and the file keeps references in their place." width="800">
 
 On first launch, choose a passphrase and save the recovery code somewhere separate. Add a test key named `Stripe`. For a new key, arm **Safe Copy** before copying it from the provider. Clipboard watchers can still read the original copy. For an existing project, import its `.env` and review the changes. Check old copies and Git history separately.
 
@@ -53,7 +53,7 @@ STRIPE_KEY=handoff:Stripe
 
 ## Send an API key without pasting it in chat
 
-<img src="docs/readme/send.gif" alt="Ann sends her card and Ben sends an encrypted file for Ann." width="560">
+<img src="docs/readme/send.gif" alt="Close up: Ben picks the Stripe key, seals it for Ann and drags the file into Slack, where it is only ciphertext. Ann keeps the key." width="390">
 
 1. **Exchange a card.** Both people install KeyHandoff. Ann shares her card with Ben. He opens it and verifies her fingerprint with her over a trusted channel.
 2. **Send the file.** Ben chooses **Send a key**, Ann and his Stripe test key. He sends the encrypted `Key for Ann.handoff` file through Slack, Teams or email.
@@ -88,7 +88,7 @@ Review the command, folder, requested key and delivery mode. A program reading t
 
 ## Replace a team key
 
-<img src="docs/readme/teams.gif" alt="After Lee leaves, Ben and Ann receive the replacement." width="560">
+<img src="docs/readme/teams.gif" alt="Lee is taken off the team, the old Stripe key stops working and the new one goes to Ann and Kai only." width="800">
 
 **Welcome** lets you review the recipient and keys linked to the team before sending. Team identity survives a rename. Resolve ambiguous older links before continuing.
 
