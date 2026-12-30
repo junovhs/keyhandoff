@@ -36,7 +36,7 @@ export const docs = defineDocs({
   },
   identity: { name: "KeyHandoff", version, channel: "Pre-release", maker: { name: "Strange Systems", href: "#strange-systems" } },
   title: "User manual",
-  lead: "Keep API keys on your computer, share them with teammates and control which programs can use them.",
+  lead: "KeyHandoff is a free, open-source desktop app that stores your API keys, sends them to teammates and controls which programs can use them.",
   facts: defineFacts({
     platforms: { value: "Windows, macOS 10.15 or later, and Linux (X11)", reviewed: REVIEWED },
     status: { value: "pre-release software and has not had an independent security audit", reviewed: REVIEWED },
@@ -57,10 +57,20 @@ export const docs = defineDocs({
       title: "User manual",
       landing: {
         id: "user-manual",
-        title: "User manual",
-        question: "How do I use KeyHandoff?",
-        answer: "Start with a test key. Import a project, approve one command, then review requests in Activity. On Windows, Automations also lets you manage scheduled PowerShell jobs.",
+        title: "What KeyHandoff does",
+        question: "What does KeyHandoff do?",
+        answer: "An API key is a password that lets a program use a service such as Stripe or OpenAI. KeyHandoff stores those keys in encrypted form on your own computer, so they do not have to sit in project files or chat messages.",
         blocks: [
+          { kind: "p", text: "You can use KeyHandoff to do three things:" },
+          {
+            kind: "steps",
+            items: [
+              { title: "Store your keys", text: "Save a key by hand, or import the keys from a project's `.env` file. KeyHandoff encrypts each key and replaces it in the file with a reference, such as `handoff:Stripe`." },
+              { title: "Send a key to a teammate", text: "KeyHandoff makes an encrypted file that only your teammate's computer can open. You can send that file by email, in a chat app or in any other way. Your teammate needs KeyHandoff too." },
+              { title: "Decide which programs can use a key", text: "When a program or an AI agent needs a key, KeyHandoff shows you the command and the key it wants. The program gets access only if you approve it." },
+            ],
+          },
+          { kind: "p", text: "You do not need an account, and there is no KeyHandoff server that holds your keys." },
           { kind: "callout", tone: "warn", text: "KeyHandoff is {fact:status}. Use it with test keys for now." },
           {
             kind: "cards",
@@ -86,7 +96,7 @@ export const docs = defineDocs({
               id: "what-is-it",
               title: "What is KeyHandoff?",
               question: "What is KeyHandoff?",
-              answer: "KeyHandoff is a free, open-source API key manager. Keep keys on your computer, send them to teammates and decide which programs and AI agents can use them. It has {fact:network}.",
+              answer: "KeyHandoff is a free, open-source app that encrypts your API keys on your computer, sends them to teammates in encrypted files and asks you before a program uses one. It has {fact:network}.",
               blocks: [
                 { kind: "p", text: "Start with your own project. Import a `.env` file and replace secret values with references to your local vault. Review the command and delivery mode when a program asks for access." },
                 { kind: "p", text: "To share a key, both people install KeyHandoff. Get the recipient’s card and send back an encrypted file through chat or email. The recipient can keep the key after opening the file." },

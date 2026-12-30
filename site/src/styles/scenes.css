@@ -16,8 +16,8 @@
 .engrave { position: absolute !important; z-index: -1; width: 1240px; height: 1240px; top: 50%; left: 50%; margin: -620px; fill: none; stroke: rgba(222, 216, 255, .075); stroke-width: .8; pointer-events: none; }
 .engrave.left { margin-left: -1080px; } .engrave.right { margin-left: -160px; }
 .cx-hero { position: relative; text-align: center; padding: clamp(36px, 6svh, 96px) 0 calc(var(--gap) + 30px); display: flex; flex-direction: column; align-items: center; }
-.cx-hero h1 { font-size: clamp(44px, 5.1vw, 78px); text-wrap: balance; }
-.cx-hero > p { margin-top: 16px; font-size: 20px; color: var(--text-2); }
+.cx-hero h1 { font-size: min(clamp(44px, 5.1vw, 78px), 12.2vw, max(44px, 8svh)); text-wrap: balance; }
+.cx-hero > p { margin-top: 18px; padding: 0 20px; max-width: 47em; font-size: 18.5px; line-height: 1.5; color: var(--text-2); text-wrap: balance; }
 .cx-hero .cta { margin: 24px 0 34px; justify-content: center; }
 
 /* Any KeyHandoff window. Its insides come from the app's stylesheet. */
@@ -58,13 +58,26 @@
 .sc .ledger-row.new + .ledger-row::before { opacity: 1; }
 
 .sc-chat { left: 430px; width: 380px; border-radius: 14px; background: #0d0d10; box-shadow: 0 0 0 1px rgba(255, 255, 255, .1), 0 50px 100px -30px #000; text-align: left; overflow: hidden; z-index: 5; }
-.sc-chat-top { display: flex; align-items: center; gap: 9px; height: 48px; padding: 0 20px; border-bottom: 1px solid var(--line); font-size: 15px; font-weight: 600; }
-.sc-chat-top svg { color: var(--text-3); }
-.sc-chat canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
-.sc-msg { display: flex; gap: 12px; padding: 22px 20px 0; } .sc-msg strong { font-size: 14px; } .sc-msg p { font-size: 16px; line-height: 1.4; color: #d6d6da; }
-.sc-msg .slot { margin-top: 10px; }
-.sc-msg .av { flex: none; width: 34px; height: 34px; border-radius: 9px; display: grid; place-items: center; font-size: 14px; background: #2a2a31; } .sc-msg .av.ann { background: #dcd6f6; color: var(--on-pearl); }
-.sc-spec { position: absolute; left: 20px; right: 20px; bottom: 16px; padding-top: 14px; border-top: 1px solid var(--line); font: 11px var(--mono); color: var(--text-3); }
+.sc-chat canvas { position: absolute; inset: 0; z-index: 3; width: 100%; height: 100%; }
+.sc-chat .slot { position: absolute; left: 104px; top: 204px; }
+
+/* The places that can carry the file, each in its own clothes. The file always sits at 104, 204. */
+.ch { position: absolute; inset: 0 0 58px; font-family: var(--font); color: #e9e9ec; background: #1a1d21; will-change: opacity, transform; }
+.ch strong { font-size: 15px; font-weight: 650; } .ch small, .ch span { font-size: 12.5px; font-weight: 400; color: #9a9ba0; } .ch p { font-size: 15px; line-height: 1.35; }
+.ch-top { display: flex; align-items: center; gap: 10px; height: 54px; padding: 0 18px; border-bottom: 1px solid rgba(255, 255, 255, .09); } .ch-top strong { font-size: 18px; letter-spacing: -.02em; color: #fff; } .ch-top span { margin-left: auto; font-size: 13.5px; }
+.brand-mark { display: block; flex: none; overflow: visible; }
+.ch .av { flex: none; width: 34px; height: 34px; border-radius: 8px; display: grid; place-items: center; font-size: 14px; background: #3d6fb4; color: #fff; } .ch .av.ann { background: #dcd6f6; color: #17131f; }
+.ch.slack { padding-left: 50px; } .ch-rail { position: absolute; left: 0; top: 0; bottom: 0; width: 50px; display: flex; flex-direction: column; align-items: center; gap: 14px; padding-top: 12px; background: #4a154b; } .ch-rail b { width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center; background: #fff; color: #4a154b; font-size: 15px; } .ch-rail i { width: 20px; height: 20px; border-radius: 6px; background: rgba(255, 255, 255, .22); }
+.ch-msg { position: absolute; left: 62px; right: 10px; top: 72px; display: flex; gap: 10px; } .ch-msg.two { top: 158px; gap: 8px; align-items: flex-start; } .slack .ch-msg.two strong { line-height: 34px; }
+.ch.email { background: #f6f8fc; color: #1f1f1f; } .email .ch-top { border-color: #dfe3ea; } .email .ch-top strong { color: #444746; } .email h4 { margin: 0; padding: 18px 22px 0; font-size: 21px; font-weight: 500; letter-spacing: -.02em; } .ch-from { display: flex; gap: 11px; align-items: center; padding: 14px 22px 0; } .ch-from div { display: grid; } .email .av { border-radius: 50%; } .email span { color: #5f6368; }
+.ch.teams { background: #1f1f1f; } .teams .ch-top { background: #3d3e78; border: 0; } .teams .ch-top span { color: #dcdcf7; }
+.ch-in { position: absolute; left: 18px; top: 82px; max-width: 262px; padding: 10px 14px; border-radius: 8px; background: #333336; } .ch-out { position: absolute; left: 92px; top: 192px; width: 260px; height: 196px; border-radius: 10px; background: #4f52b2; }
+.ch.insta { background: #000; } .ch-who { display: flex; gap: 11px; align-items: center; padding: 12px 18px 0; } .ch-who div { display: grid; line-height: 1.25; } .ch-who i { width: 42px; height: 42px; padding: 2.5px; border-radius: 50%; background: linear-gradient(45deg, #fdc468, #fa5a3c, #d62976, #5b51d8); } .ch-who b { width: 100%; height: 100%; display: grid; place-items: center; border-radius: 50%; border: 2.5px solid #000; background: #dcd6f6; color: #17131f; font-style: normal; font-size: 15px; }
+.insta .ch-in { top: 130px; border-radius: 20px; background: #262626; } .insta .ch-out { border-radius: 22px; background: linear-gradient(200deg, #9b36e8, #5a51f2 60%, #3797f0); } .ch-seen { position: absolute; right: 30px; top: 391px; }
+.ch.post { background: #14110d; } .ch-env { position: absolute; inset: 14px 14px 6px; border-radius: 5px; background: linear-gradient(170deg, #f2ead8, #e2d6bb); color: #2c271d; box-shadow: 0 24px 40px -16px #000; border: 9px solid; border-image: repeating-linear-gradient(-45deg, #c8483c 0 12px, #f2ead8 12px 24px, #3f69a8 24px 36px, #f2ead8 36px 48px) 9; }
+.ch-to { position: absolute; left: 20px; top: 40px; font: 500 17px/1.35 "Segoe Print", "Bradley Hand", "Comic Sans MS", cursive !important; } .ch-stamp { position: absolute; right: 14px; top: 14px; width: 62px; height: 76px; display: grid; place-items: center; align-content: center; gap: 3px; background: #c8483c; outline: 3px dotted #f2ead8; outline-offset: -1px; } .ch-stamp small { color: #fff; font-weight: 700; } .ch-mark { position: absolute; right: 40px; top: 56px; width: 130px; opacity: .75; transform: rotate(-9deg); }
+.ch-file { position: absolute; left: 106px; top: 360px; z-index: 4; font: 600 14.5px/1.3 var(--font); color: #fff; } .ch-file[data-dark] { color: #2c271d; }
+.ch-dock { position: absolute; inset: auto 0 0; z-index: 4; height: 58px; display: flex; align-items: center; justify-content: center; gap: 12px; background: #0d0d10; border-top: 1px solid var(--line); } .ch-dock span { width: 42px; height: 42px; display: grid; place-items: center; border-radius: 11px; opacity: .5; border: 1px solid transparent; } .ch-dock [data-on] { opacity: 1; background: rgba(255, 255, 255, .1); border-color: rgba(255, 255, 255, .2); }
 
 .sc-fly { position: absolute; left: 0; top: 0; z-index: 4; background: none !important; overflow: visible !important; visibility: hidden; }
 .sc-fly .card-file { max-width: none; margin: 0; padding: 0; aspect-ratio: auto; transition: none; display: block; }
@@ -95,10 +108,11 @@
 /* ---- the other sections ---- */
 .cx-sec { position: relative; padding: var(--gap) 0; text-align: center; display: flex; flex-direction: column; align-items: center; justify-content: center; }
 .cx-hero > *, .cx-sec > * { position: relative; }
-.cx-sec .sc { margin: 46px 0 34px; }
+.cx-sec .sc { margin: 42px 0 30px; }
 .cx-sec h2 { padding: 0 20px; font-size: clamp(38px, 5vw, 72px); }
 .more-link { color: var(--accent-ink); font-size: 17px; text-decoration: none; } .more-link::after { content: " →"; } .more-link:hover { text-decoration: underline; }
-.fine { font-size: 17px; color: var(--text-2); margin-bottom: 10px; }
+/* One plain explanation per section, under the picture. */
+.say { max-width: 43em; padding: 0 24px; margin-bottom: 14px; font-size: 17.5px; line-height: 1.55; color: var(--text-2); text-wrap: balance; }
 .pane { background: #0d0d10; border-radius: 14px; box-shadow: 0 0 0 1px rgba(255, 255, 255, .1), 0 50px 100px -30px #000; text-align: left; font-family: var(--mono); }
 .pane-top { display: flex; align-items: center; gap: 7px; height: 46px; padding: 0 18px; border-bottom: 1px solid var(--line); } .pane-top i { width: 10px; height: 10px; border-radius: 50%; background: #2c2c32; } .pane-top span { margin-left: 8px; font: 500 14px var(--font); color: var(--text-2); }
 
@@ -143,17 +157,20 @@
 .rp-key { position: relative; width: 116px; height: 130px; border-radius: 20px; display: grid; place-items: center; background: #0b0b0e; box-shadow: inset 0 0 0 1px rgba(226, 218, 255, calc(.13 + var(--has) * .45)), 0 0 60px -14px rgba(214, 205, 255, calc(var(--has) * .8)); } .rp-key .us-key { position: absolute; width: 50px; height: 80px; } .us-key.old path { fill: #cfcfd6; }
 
 @media (max-width: 860px) {
-  .cx-hero > p { font-size: 17px; max-width: 26ch; } .cx .sc { width: 100%; } .sc-view { overflow: hidden; overflow: clip; overflow-clip-margin: 60px; } .sc-pause { right: 20px; }
+  .cx-hero > p { font-size: 17px; } .say { font-size: 16.5px; } .cx .sc { width: 100%; } .sc-view { overflow: hidden; overflow: clip; overflow-clip-margin: 60px; } .sc-pause { right: 20px; }
   .cx { --gap: 90px; } .cx-sec .sc { margin: 34px 0 84px; } .engrave { width: 760px; height: 760px; margin: -380px; } .engrave.left { margin-left: -560px; } .engrave.right { margin-left: -200px; }
-  .sc-beats, .sc-beats.spread { grid-template-columns: none; gap: 10px; margin-bottom: 20px; } .sc-beats.spread button:nth-child(n) { grid-column: auto; } .sc-beats button { font-size: 15px; letter-spacing: -.02em; min-height: 46px; padding-bottom: 11px; } .fine { max-width: 30ch; }
+  .sc-beats, .sc-beats.spread { grid-template-columns: none; gap: 10px; margin-bottom: 20px; } .sc-beats.spread button:nth-child(n) { grid-column: auto; } .sc-beats button { font-size: 15px; letter-spacing: -.02em; min-height: 46px; padding-bottom: 11px; }
 }
 
 /* Square and tall windows. The scene can only be as wide as the window, so the headline
    takes two big lines and the gaps loosen to use the height. */
 @media (min-width: 561px) and (max-aspect-ratio: 5/4) {
-  .cx-hero h1, .cx-sec h2 { font-size: min(11vw, 9.6svh); }
+  .cx-hero h1 { font-size: min(11vw, 9.6svh); } .cx-sec h2 { font-size: min(8.2vw, 8.6svh); }
   .cx-hero .pearl-text, .cx-sec .pearl-text { display: block; width: fit-content; margin: 0 auto; padding-bottom: .08em; }
-  .cx-hero > p { margin-top: 2.4svh; font-size: clamp(18px, 2.3svh, 27px); max-width: none; }
+  .cx-hero > p { margin-top: 2.4svh; font-size: clamp(18px, 1.9svh, 23px); }
   .cx-hero .cta { margin: clamp(26px, 3svh, 44px) 0 clamp(36px, 4.6svh, 68px); }
-  .cx-sec .sc { margin: clamp(40px, 4.6svh, 68px) 0 72px; }
+  .cx-sec .sc { margin: clamp(40px, 4.6svh, 68px) 0 64px; }
 }
+
+/* The main title is always two rows, at every window shape. */
+.cx-hero h1 .pearl-text { display: table; margin: 0 auto; white-space: nowrap; }

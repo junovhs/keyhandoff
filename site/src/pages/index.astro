@@ -76,7 +76,7 @@ const APP_CSS = scopeAppCss(appCss);
       <header class="cx-hero">
         <Guilloche a={12} b={5} />
         <h1>API keys without <span class="pearl-text">the copy-paste.</span></h1>
-        <p>Kept on your computer. Sent sealed. Free and open source.</p>
+        <p>KeyHandoff is a free, open-source app that encrypts your API keys and stores them on your own computer. When a teammate needs a key, KeyHandoff makes an encrypted file that only they can open. You can send that file through any app.</p>
         <div class="cta">
           <a class="btn primary" href="#download"><Icon name="down" />Download</a>
           <a class="btn secondary" href="#keep">See how it works <ArrowDown size={16}/></a>
@@ -88,28 +88,31 @@ const APP_CSS = scopeAppCss(appCss);
         <Guilloche a={9} b={4} side="right" />
         <h2>Get the secrets <span class="pearl-text">out of your .env.</span></h2>
         <Keep />
+        <p class="say">Many projects store API keys as plain text in a file called .env. KeyHandoff moves those keys into encrypted storage on your computer and leaves a reference to each one in the file.</p>
         <a class="more-link" href="/docs/import-env/">Import a .env file</a>
       </section>
 
       <section class="cx-sec" id="use">
         <Guilloche a={16} b={3} side="center" />
-        <h2>Run your code. <span class="pearl-text">Never paste a key.</span></h2>
+        <h2>Run your code <span class="pearl-text">without pasting a key.</span></h2>
         <Use />
+        <p class="say">With supported programs, such as Node.js, your code only ever holds a stand-in, and KeyHandoff swaps in the real key as the request leaves for the provider, such as Stripe. Other programs receive the real key after you approve it.</p>
         <a class="more-link" href="/docs/keyhandoff-run/">Which programs get a stand-in</a>
       </section>
 
       <section class="cx-sec" id="control">
         <Guilloche a={7} b={11} side="left" />
-        <h2>AI asks. <span class="pearl-text">You decide.</span></h2>
+        <h2>You decide when <span class="pearl-text">AI can use your keys.</span></h2>
         <Control />
+        <p class="say">When an AI agent such as Claude Code runs a command that needs a key, KeyHandoff shows you the command, the folder and the key. The command gets the key only if you allow it.</p>
         <a class="more-link" href="/docs/allowing-programs/">How access works</a>
       </section>
 
       <section class="cx-sec" id="replace">
         <Guilloche a={14} b={6} side="right" />
-        <h2>Someone left. <span class="pearl-text">Swap the key.</span></h2>
+        <h2>Replace a key <span class="pearl-text">when someone leaves.</span></h2>
         <Replace />
-        <p class="fine">Rotate it at the provider first. That kills the old one.</p>
+        <p class="say">Create a new key with the provider, such as Stripe, and turn the old one off. Then save the new key in KeyHandoff and send it to the people who are still on the team.</p>
         <a class="more-link" href="/docs/team-folders/">Manage a team</a>
       </section>
 

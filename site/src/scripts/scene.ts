@@ -115,7 +115,7 @@ export function play(name: string, make: ($: <T extends Element = HTMLElement>(s
   const measure = () => {
     const w = view.clientWidth;
     camera = w < 760;
-    scale = camera ? Math.min(1, w / scene.narrow) : Math.min(w / W, scene.fit?.() ?? clamp((innerHeight - 392) / H, .74, 1.25));
+    scale = camera ? Math.min(1, w / scene.narrow) : Math.min(w / W, scene.fit?.() ?? clamp((innerHeight - 440) / H, .74, 1.25));
     view.style.height = `${H * scale}px`; view.style.marginTop = `${-(scene.lead ?? 0) * scale}px`;
     root.style.setProperty("--stage", `${camera ? w - 40 : W * scale}px`);
     scene.measure(rect, scale);

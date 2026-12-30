@@ -1,7 +1,7 @@
-// The hero scene: Ben sends Ann a key through Slack.
+// The hero scene: Ben sends Ann a key, and it makes no difference what carries it.
 import { type Point, type Rect, between, clamp, glide, hash, hex, io, mix, play, point, press, seg, show, spot, win } from "./scene";
 
-play("handoff", ($) => {
+play("handoff", ($, all) => {
 const ben = $("#sc-ben"), ann = $("#sc-ann"), chat = $("[data-chat]");
 const screens = {
   benHome: $("#sc-ben [data-screen=home]"), send: $("[data-screen=send]"), sealed: $("[data-screen=sealed]"),
@@ -13,7 +13,14 @@ const sendBtn = $("[data-send]"), pick = $("[data-pick]"), sealBtn = $("[data-se
 const newRow = $("#sc-ann .ledger-row.new"), count = $("#sc-ann [data-count]"), reply = $("[data-reply]");
 const railLit = $(".sc-rail i");
 
-const END = 14.4;
+const fileName = $("[data-file-name]");
+const channels = all("[data-channel]"), dock = all("[data-dock]");
+
+const END = 16.9;
+/* The file waits in the middle while the places that could carry it flip past. The rest
+   of the scene is written as if that pause weren't there. */
+const HOLD = 6.6, PAUSE = 2.5, FLIPS = [0, 6.8, 7.4, 8, 8.6];
+const story = (t: number) => (t < HOLD ? t : Math.max(HOLD, t - PAUSE));
 const ROW_H = 44;
 let R: Record<"row" | "ben" | "chat" | "ann" | "land" | "send" | "seal" | "keep" | "lens", Rect>;
 let dpr = 1;
@@ -36,7 +43,7 @@ function cipher(t: number, c: Rect, power: number, churn: number) {
   if (power < .01 || x0 > R.lens.w || x0 + c.w < 0) return;
   ctx.save();
   ctx.beginPath(); ctx.roundRect(x0, y0, c.w, c.h, 13);
-  ctx.fillStyle = `rgba(150,138,220,${.1 * power})`; ctx.fill();
+  ctx.fillStyle = "#0e0c16"; ctx.fill();
   ctx.strokeStyle = pearl(.5 + .5 * Math.sin(t * 1.3), .5 * power); ctx.lineWidth = 1; ctx.stroke();
   ctx.clip();
   const from = Math.floor(x0 / CW), to = Math.ceil((x0 + c.w) / CW);
@@ -49,13 +56,13 @@ function cipher(t: number, c: Rect, power: number, churn: number) {
   }
   ctx.restore();
 }
-function drawLens(t: number, c: Rect) {
+function drawLens(t: number, c: Rect, now: number) {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, R.lens.w, R.lens.h);
   ctx.font = '500 11.5px "Geist Mono Variable", monospace';
-  if (t > 5 && t < 9) cipher(t, c, 1, 1);
+  if (t > 5 && t < 9) cipher(now, c, 1, 1);
   // What Slack keeps: the same bytes, going cold once Ann has opened the file.
-  if (t >= 7.35) cipher(t, R.chat, mix(1, .5, seg(t, 7.6, 9)), .35);
+  if (t >= 7.35) cipher(now, R.chat, mix(1, .6, seg(t, 7.6, 9)), .35);
   // The boundary lights where the card is crossing it.
   for (const [edge, dir] of [[0, 1], [R.lens.w - 2, -1]]) {
     const near = c.x < R.lens.x + edge && c.x + c.w > R.lens.x + edge && t > 5 && t < 9 ? 1 : 0;
@@ -70,7 +77,8 @@ function drawLens(t: number, c: Rect) {
 }
 
 
-function draw(t: number, stage: HTMLElement) {
+function draw(now: number, stage: HTMLElement) {
+  const t = story(now);
   // Which screen each window is on.
   show(screens.send, win(t, 1.35, 1.75, 3.3, 3.7), 16);
   show(screens.sealed, win(t, 3.45, 3.95, 7.5, 7.9), 0);
@@ -112,9 +120,14 @@ function draw(t: number, stage: HTMLElement) {
   newRow.style.setProperty("--glow", `${has ? mix(1, .42, seg(t, 11.1, 12.4)) : 0}`);
   count.textContent = has ? "2 keys" : "1 key";
 
-  // Slack.
+  // What carries it: each place slides over the last, and the row below marks which.
   show(reply, seg(t, 5.7, 6.2), 10);
-  drawLens(t, c);
+  const place = FLIPS.filter((at) => now >= at).length - 1;
+  channels.forEach((el, i) => { const k = i ? seg(now, FLIPS[i], FLIPS[i] + .2) : 1; el.style.visibility = i < place - 1 || !k ? "hidden" : "visible"; el.style.transform = `translateX(${(1 - k) * 100}%)`; });
+  dock.forEach((el, i) => el.toggleAttribute("data-on", i === place));
+  drawLens(t, c, now);
+  show(fileName, seg(t, 6.1, 6.5) * (1 - seg(t, 7.2, 7.6)));
+  fileName.toggleAttribute("data-dark", place === 1 || place === 4);
 
   // One cursor: Ben's until the file is in the chat, then Ann's.
   const held = t > 5 && t < 6.4;
@@ -139,10 +152,10 @@ function draw(t: number, stage: HTMLElement) {
 }
 
 return {
-  end: END, still: 12.6, narrow: 380, lead: 64, draw,
+  end: END, still: 15.1, narrow: 380, lead: 64, draw,
   // On a laptop the whole scene fits under the headline.
-  fit: () => Math.min(1.2, Math.max(.86, (innerHeight - 366) / 524)),
-  focus: (t) => mix(mix(170, 620, seg(t, 5, 6.3, io)), 1070, seg(t, 7.35, 8.6, io)),
+  fit: () => Math.min(1.2, Math.max(.74, (innerHeight - 470) / 524)),
+  focus: (now) => { const t = story(now); return mix(mix(170, 620, seg(t, 5, 6.3, io)), 1070, seg(t, 7.35, 8.6, io)); },
   measure(rect, scale) {
     newRow.style.height = `${ROW_H}px`;
     R = { row: rect(pick), ben: rect($("[data-slot-ben]")), chat: rect($("[data-slot-chat]")), ann: rect($("[data-slot-ann]")), land: rect(newRow), send: rect(sendBtn), seal: rect(sealBtn), keep: rect(keep), lens: rect(chat) };

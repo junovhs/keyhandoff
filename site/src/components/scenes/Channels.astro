@@ -1,0 +1,41 @@
+---
+// The middle of the hero: one sealed file, and five places that can carry it. Every
+// screen leaves the same space for the file, so the file holds still while they flip.
+import Brand from "./Brand.astro";
+const names = ["slack", "email", "teams", "instagram", "post"] as const;
+---
+<div class="sc-chat" data-chat>
+  <div class="ch slack" data-channel>
+    <div class="ch-rail"><b>S</b><i></i><i></i><i></i></div>
+    <div class="ch-top"><Brand name="slack" /><strong>Slack</strong><span># shop-dev</span></div>
+    <div class="ch-msg"><b class="av ann">A</b><div><strong>Ann <small>10:24</small></strong><p>Can you send me the Stripe key?</p></div></div>
+    <div class="ch-msg two" data-reply><b class="av">B</b><strong>Ben <small>10:25</small></strong></div>
+  </div>
+  <div class="ch email" data-channel>
+    <div class="ch-top"><Brand name="email" /><strong>Email</strong></div>
+    <h4>The Stripe key</h4>
+    <div class="ch-from"><b class="av">B</b><div><strong>Ben</strong><span>to Ann</span></div></div>
+  </div>
+  <div class="ch teams" data-channel>
+    <div class="ch-top"><Brand name="teams" size={24} /><strong>Teams</strong><span>Ann</span></div>
+    <p class="ch-in">Can you send me the Stripe key?</p>
+    <div class="ch-out"></div>
+  </div>
+  <div class="ch insta" data-channel>
+    <div class="ch-top"><Brand name="instagram" /><strong>Instagram</strong></div>
+    <div class="ch-who"><i><b>A</b></i><div><strong>ann.codes</strong><span>Active now</span></div></div>
+    <p class="ch-in">stripe key?? 🙏</p>
+    <div class="ch-out"></div><span class="ch-seen">Seen</span>
+  </div>
+  <div class="ch post" data-channel>
+    <div class="ch-env">
+      <p class="ch-to">Ann<br />14 Harbour Road<br />Second floor</p>
+      <div class="ch-stamp"><svg viewBox="26 6 68 108" width="22" height="35"><path d="M26 6h68v52H74v16h20v14H74v12h20v14H46V58H26zM46 24v16h20V24z" fill="#fff" fill-rule="evenodd" /></svg><small>1st</small></div>
+      <svg class="ch-mark" viewBox="0 0 120 60" fill="none" stroke="#4a4438" stroke-width="1.6"><circle cx="30" cy="30" r="24" /><circle cx="30" cy="30" r="17" /><path d="M56 16q8-6 16 0t16 0 16 0 16 0M58 26q8-6 16 0t16 0 16 0 16 0M58 36q8-6 16 0t16 0 16 0 16 0M56 46q8-6 16 0t16 0 16 0 16 0" /></svg>
+    </div>
+  </div>
+  <div class="slot" data-slot-chat></div>
+  <canvas data-bytes></canvas>
+  <p class="ch-file" data-file-name>Key for Ann.handoff</p>
+  <div class="ch-dock">{names.map((n) => <span data-dock><Brand name={n} size={21} /></span>)}</div>
+</div>

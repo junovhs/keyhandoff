@@ -30,6 +30,7 @@ Use the same synthetic Stripe test key throughout. Keep the app’s black glass,
 
 ## Editorial boundaries
 
+- Write public copy in plain language, following ISO 24495-1:2023. Use full sentences that name the thing: say what is stored, what is sent and who can open it. Avoid clipped fragments such as “Sent sealed.”
 - “Without the copy-paste” describes the workflow. A first capture can involve one copy. Avoid universal clipboard or history guarantees.
 - A file opens once under normal use. A recipient can retain the key. Revoking a permission or excluding a member stops future access through that path. It cannot retract delivered credentials.
 - Say what the program gets before approval. Stand-ins depend on the runtime and platform. Real-value delivery can expose a key to the program. Session grants may cover multiple commands. Never promise absolute isolation.
