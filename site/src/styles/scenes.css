@@ -5,7 +5,8 @@
 .cx main { overflow: clip; }
 
 /* The ground: near black, with fine lines that hold the page in place. The app windows stay pure black on it. */
-.cx { --ground: #060608; }
+/* Half the space between two sections. It never follows the window height, or tall windows fill with nothing. */
+.cx { --ground: #060608; --gap: 120px; }
 .rails { position: absolute; inset: 0; z-index: -1; width: min(1400px, 100% - 24px); margin: 0 auto; pointer-events: none; border: solid rgba(255, 255, 255, .055); border-width: 0 1px; }
 .cx { position: relative; }
 .cx-sec::before, .cx .end::before { content: ""; position: absolute; top: 0; left: 50%; width: min(1400px, 100vw - 24px); height: 13px; transform: translate(-50%, -6px); pointer-events: none;
@@ -14,7 +15,7 @@
 .cx-sec::after { content: ""; position: absolute; inset: 0; z-index: -1; pointer-events: none; background: radial-gradient(60% 46% at 50% 54%, rgba(176, 166, 236, .06), transparent 75%); }
 .engrave { position: absolute !important; z-index: -1; width: 1240px; height: 1240px; top: 50%; left: 50%; margin: -620px; fill: none; stroke: rgba(222, 216, 255, .075); stroke-width: .8; pointer-events: none; }
 .engrave.left { margin-left: -1080px; } .engrave.right { margin-left: -160px; }
-.cx-hero { position: relative; text-align: center; padding: 44px 0 150px; display: flex; flex-direction: column; align-items: center; }
+.cx-hero { position: relative; text-align: center; padding: clamp(36px, 6svh, 96px) 0 calc(var(--gap) + 30px); display: flex; flex-direction: column; align-items: center; }
 .cx-hero h1 { font-size: clamp(44px, 5.1vw, 78px); text-wrap: balance; }
 .cx-hero > p { margin-top: 16px; font-size: 20px; color: var(--text-2); }
 .cx-hero .cta { margin: 24px 0 34px; justify-content: center; }
@@ -31,7 +32,7 @@
 .kwin .kb.pick { background: var(--pearl); color: var(--on-pearl); border-color: transparent; }
 
 /* ---- hero scene. Coordinates are a fixed 1240 x 524 stage, scaled to fit. ---- */
-.sc { position: relative; width: min(1320px, 100% - 64px); }
+.sc { position: relative; width: min(1480px, 100% - 64px); }
 .sc-view { position: relative; }
 .sc-stage { position: absolute; left: 0; top: 0; transform-origin: 0 0; opacity: 0; --lx: 170px; --ly: 270px; --lit: .5; }
 .sc-stage > .kwin, .sc-chat { position: absolute; }
@@ -92,7 +93,7 @@
 .sc-pause[data-state="done"] { color: #fff; padding: 0 16px; }
 
 /* ---- the other sections ---- */
-.cx-sec { position: relative; min-height: 128svh; padding: 150px 0; text-align: center; display: flex; flex-direction: column; align-items: center; justify-content: center; }
+.cx-sec { position: relative; padding: var(--gap) 0; text-align: center; display: flex; flex-direction: column; align-items: center; justify-content: center; }
 .cx-hero > *, .cx-sec > * { position: relative; }
 .cx-sec .sc { margin: 46px 0 34px; }
 .cx-sec h2 { padding: 0 20px; font-size: clamp(38px, 5vw, 72px); }
@@ -143,6 +144,16 @@
 
 @media (max-width: 860px) {
   .cx-hero > p { font-size: 17px; max-width: 26ch; } .cx .sc { width: 100%; } .sc-view { overflow: hidden; overflow: clip; overflow-clip-margin: 60px; } .sc-pause { right: 20px; }
-  .cx-sec { min-height: 0; padding: 130px 0; } .cx-sec .sc { margin: 34px 0 84px; } .engrave { width: 760px; height: 760px; margin: -380px; } .engrave.left { margin-left: -560px; } .engrave.right { margin-left: -200px; }
+  .cx { --gap: 90px; } .cx-sec .sc { margin: 34px 0 84px; } .engrave { width: 760px; height: 760px; margin: -380px; } .engrave.left { margin-left: -560px; } .engrave.right { margin-left: -200px; }
   .sc-beats, .sc-beats.spread { grid-template-columns: none; gap: 10px; margin-bottom: 20px; } .sc-beats.spread button:nth-child(n) { grid-column: auto; } .sc-beats button { font-size: 15px; letter-spacing: -.02em; min-height: 46px; padding-bottom: 11px; } .fine { max-width: 30ch; }
+}
+
+/* Square and tall windows. The scene can only be as wide as the window, so the headline
+   takes two big lines and the gaps loosen to use the height. */
+@media (min-width: 561px) and (max-aspect-ratio: 5/4) {
+  .cx-hero h1, .cx-sec h2 { font-size: min(11vw, 9.6svh); }
+  .cx-hero .pearl-text, .cx-sec .pearl-text { display: block; width: fit-content; margin: 0 auto; padding-bottom: .08em; }
+  .cx-hero > p { margin-top: 2.4svh; font-size: clamp(18px, 2.3svh, 27px); max-width: none; }
+  .cx-hero .cta { margin: clamp(26px, 3svh, 44px) 0 clamp(36px, 4.6svh, 68px); }
+  .cx-sec .sc { margin: clamp(40px, 4.6svh, 68px) 0 72px; }
 }

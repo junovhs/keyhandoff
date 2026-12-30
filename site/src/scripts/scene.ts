@@ -115,7 +115,7 @@ export function play(name: string, make: ($: <T extends Element = HTMLElement>(s
   const measure = () => {
     const w = view.clientWidth;
     camera = w < 760;
-    scale = camera ? Math.min(1, w / scene.narrow) : Math.min(w / W, scene.fit?.() ?? clamp((innerHeight - 366) / H, .74, 1.08));
+    scale = camera ? Math.min(1, w / scene.narrow) : Math.min(w / W, scene.fit?.() ?? clamp((innerHeight - 392) / H, .74, 1.25));
     view.style.height = `${H * scale}px`; view.style.marginTop = `${-(scene.lead ?? 0) * scale}px`;
     root.style.setProperty("--stage", `${camera ? w - 40 : W * scale}px`);
     scene.measure(rect, scale);
@@ -125,7 +125,7 @@ export function play(name: string, make: ($: <T extends Element = HTMLElement>(s
   const draw = () => {
     scene.draw(Math.max(0, t), stage);
     // Waiting scenes stand dim. The start is a line of light that crosses and switches them on.
-    stage.style.opacity = `${mix(.34, 1, seg(t, -CUE + .15, -.1)) * mix(.45, 1, clamp((t - jumped) / .3))}`;
+    stage.style.opacity = `${mix(.55, 1, seg(t, -CUE + .15, -.1)) * mix(.45, 1, clamp((t - jumped) / .3))}`;
     const pass = clamp((t + CUE) / CUE);
     scan.style.transform = `translateX(${mix(-40, W + 40, soft(pass))}px)`; scan.style.opacity = `${Math.sin(Math.PI * pass)}`;
     beats.forEach((b, i) => {
