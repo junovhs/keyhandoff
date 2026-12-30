@@ -31,7 +31,7 @@ KeyHandoff is a free, open-source API key manager for Windows, macOS and Linux. 
 **No account. No server to run.** Start with a test key in your own project. [Import a .env file](https://keyhandoff.dev/docs/import-env/) and replace plaintext keys with references, then [run your code](https://keyhandoff.dev/docs/keyhandoff-run/).
 
 <p align="center">
-  <a href="https://keyhandoff.dev/"><img src="docs/readme/hero.gif" alt="Ben seals a Stripe key for Ann in KeyHandoff and drops it into Slack. Slack only holds encrypted bytes. Ann opens it and keeps the key." width="800"></a>
+  <a href="https://keyhandoff.dev/"><img src="docs/readme/hero.gif" alt="Ben picks a Stripe key and KeyHandoff encrypts it for Ann. The encrypted file can travel through Slack, email, Teams, Instagram or the post. Ann opens it and keeps the key." width="800"></a>
 </p>
 
 > [!NOTE]
@@ -53,7 +53,7 @@ STRIPE_KEY=handoff:Stripe
 
 ## Send an API key without pasting it in chat
 
-<img src="docs/readme/send.gif" alt="Close up: Ben picks the Stripe key, seals it for Ann and drags the file into Slack, where it is only ciphertext. Ann keeps the key." width="390">
+<img src="docs/readme/send.gif" alt="Close up: Ben picks the Stripe key, encrypts it for Ann and sends the file. It stays encrypted in Slack, email, Teams, Instagram and the post. Ann opens it and keeps the key." width="390">
 
 1. **Exchange a card.** Both people install KeyHandoff. Ann shares her card with Ben. He opens it and verifies her fingerprint with her over a trusted channel.
 2. **Send the file.** Ben chooses **Send a key**, Ann and his Stripe test key. He sends the encrypted `Key for Ann.handoff` file through Slack, Teams or email.

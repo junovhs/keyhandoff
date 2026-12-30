@@ -16,9 +16,9 @@ const FPS = 12;
 // A phone-width page follows the action close up; a wide one shows the whole scene.
 // Below zero is the line of light that starts a scene.
 const CLIPS = [
-  ["hero", "handoff", -.9, 13.8, 1440, 1, 800],
+  ["hero", "handoff", -.9, 16.3, 1440, 1, 800],
   ["keep", "keep", -.9, 8.8, 1440, 1, 800],
-  ["send", "handoff", 2.4, 13.8, 390, 1.5, 390],
+  ["send", "handoff", 2.4, 16.3, 390, 1.5, 390],
   ["teams", "replace", -.9, 9.2, 1440, 1, 800],
 ];
 
