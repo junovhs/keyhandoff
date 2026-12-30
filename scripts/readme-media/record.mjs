@@ -11,12 +11,13 @@ import { setTimeout as wait } from "node:timers/promises";
 const SITE_PORT = 4390;
 const DEBUG_PORT = 9334;
 const out = resolve("docs/readme");
-// [file, element, seconds to record, widest crop in page pixels]
+const FPS = 15;
+// [file, scene (site/src/scripts), first and last second to record]
 const CLIPS = [
-  ["hero", ".journey", 31.2, 650],
-  ["keep", "#blind-spot .example", 4, 640],
-  ["send", "#team .example", 4, 640],
-  ["teams", "#replace .example", 4, 640],
+  ["hero", "handoff", 0, 14.4],
+  ["keep", "keep", 0, 9.4],
+  ["send", "handoff", 3, 11.6],
+  ["teams", "replace", 0, 9.8],
 ];
 
 mkdirSync(out, { recursive: true });
@@ -61,7 +62,8 @@ try {
   writeFileSync(resolve("site/public/keyhandoff.png"), Buffer.from(banner.data, "base64"));
   await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
 
-  for (const [file, selector, seconds, widest] of CLIPS) {
+  for (const [file, scene, from, to] of CLIPS) {
+    const selector = `[data-scene=${scene}] .sc-view`;
     await send("Page.navigate", { url: `http://127.0.0.1:${SITE_PORT}/` });
     for (let tries = 0; tries < 100; tries++) {
       if (await evaluate(`!!document.querySelector("${selector}") && document.readyState === "complete"`)) break;
@@ -73,34 +75,21 @@ try {
     await evaluate(`document.documentElement.style.scrollBehavior = "auto";
       document.querySelector("${selector}").scrollIntoView({block:"center"})`);
     await wait(350);
-    const box = await evaluate(`(() => { const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); const w = Math.min(r.width + 48, ${widest}); return { x: r.left + scrollX + (r.width - w) / 2, y: r.top + scrollY - 24, width: w, height: r.height + 48 }; })()`);
+    const box = await evaluate(`(() => { const r = document.querySelector("${selector}").getBoundingClientRect(); return { x: r.left + scrollX, y: r.top + scrollY - 16, width: r.width, height: r.height + 32 }; })()`);
     const frames = join(temp, file);
     mkdirSync(frames);
-    const list = [];
-    if (file === "hero") {
-      await evaluate(`document.querySelector(".jump").click();
-        document.querySelector(".toggle").click()`);
-    } else {
-      await evaluate(`document.querySelector("${selector}").getAnimations({subtree:true}).forEach(a => a.currentTime = 0)`);
-    }
-    const start = Date.now();
-    let last = start;
-    for (let i = 0; Date.now() - start < seconds * 1000; i++) {
+    // Every frame of a scene is a function of time, so step through it exactly.
+    const total = Math.round((to - from) * FPS);
+    for (let i = 0; i < total; i++) {
+      await evaluate(`seekScene["${scene}"](${from + i / FPS})`);
       const { data } = await send("Page.captureScreenshot", { format: "jpeg", quality: 92, clip: { ...box, scale: 1 }, captureBeyondViewport: false });
-      const name = `${String(i).padStart(5, "0")}.jpg`;
-      writeFileSync(join(frames, name), Buffer.from(data, "base64"));
-      const now = Date.now();
-      if (list.length) list[list.length - 1].d = (now - last) / 1000;
-      list.push({ name, d: 0.08 });
-      last = now;
-      await wait(Math.max(0, 60 - (Date.now() - now)));
+      writeFileSync(join(frames, `${String(i).padStart(5, "0")}.jpg`), Buffer.from(data, "base64"));
     }
-    writeFileSync(join(frames, "list.txt"), list.map((f) => `file '${f.name}'\nduration ${f.d.toFixed(3)}`).join("\n") + `\nfile '${list.at(-1).name}'\n`);
-    const width = Math.round(box.width);
-    execFileSync("ffmpeg", ["-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", join(frames, "list.txt"),
-      "-vf", `fps=15,scale=${width}:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=128:stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle`,
+    const width = Math.min(800, Math.round(box.width));
+    execFileSync("ffmpeg", ["-y", "-loglevel", "error", "-framerate", String(FPS), "-i", join(frames, "%05d.jpg"),
+      "-vf", `scale=${width}:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=128:stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle`,
       join(out, `${file}.gif`)]);
-    console.log(`${file}.gif: ${list.length} frames`);
+    console.log(`${file}.gif: ${total} frames`);
   }
 } finally {
   await Promise.race([send("Browser.close"), wait(1500)]);

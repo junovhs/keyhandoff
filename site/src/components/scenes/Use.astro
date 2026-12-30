@@ -1,0 +1,28 @@
+---
+// A program runs with a stand-in. The key turns real only as it leaves KeyHandoff for Stripe.
+import { Check, KeyRound, SquareTerminal } from "@lucide/astro";
+import Stage from "./Stage.astro";
+import Win from "./Win.astro";
+const KEY = "M28 8H92V60H72V78H90V90H72V98H90V112H48V60H28ZM50 24V44H70V24Z";
+---
+<Stage name="use" w={1160} h={450} label="A program sends a stand-in key. KeyHandoff swaps in the real key on the way out, and only Stripe receives it.">
+  <div class="us-wire"></div><div class="us-wire hot" data-hot></div>
+  <div class="sc-step u1" data-step><i></i>Code gets a stand-in</div>
+  <div class="sc-step u2" data-step><i></i>KeyHandoff swaps it</div>
+  <div class="sc-step u3" data-step><i></i>Stripe gets the key</div>
+  <div class="pane us-pane us-code" data-col>
+    <div class="pane-top"><i></i><i></i><i></i><span>Terminal</span></div>
+    <p><span data-type>keyhandoff run -- node test.js</span></p>
+    <svg class="us-key hollow" data-stand viewBox="26 6 68 108"><path pathLength="1" d={KEY} /></svg>
+    <p class="us-ok" data-pass><Check size={17} />Test passed</p>
+  </div>
+  <Win class="us-win" id="us-win"><div class="mini-body"><div class="facts"><div class="fact"><SquareTerminal size={17} strokeWidth={1.75} /><span class="mono">node test.js</span></div><div class="fact on"><KeyRound size={17} strokeWidth={1.75} /><span>Stripe</span></div></div></div><span class="us-line" data-line></span></Win>
+  <div class="pane us-pane us-stripe" data-col>
+    <div class="pane-top"><span class="us-brand">Stripe</span></div>
+    <p class="us-dim">api.stripe.com</p>
+    <p class="us-ok" data-ok><Check size={17} />200 OK</p>
+  </div>
+  <div class="us-fly" data-hollow><svg class="us-key hollow" viewBox="26 6 68 108"><path d={KEY} /></svg></div>
+  <div class="us-fly" data-real><svg class="us-key real" viewBox="26 6 68 108"><defs><linearGradient id="us-pearl" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#ddd5ff" /><stop offset=".35" stop-color="#c4ece6" /><stop offset=".7" stop-color="#f4d4e8" /><stop offset="1" stop-color="#d3cdff" /></linearGradient></defs><path fill="url(#us-pearl)" d={KEY} /></svg></div>
+</Stage>
+<script>import "../../scripts/use";</script>

@@ -1,0 +1,32 @@
+---
+// Claude Code stops for a key; KeyHandoff's real approval sheet (ProgramSheet in
+// ../../../../src/MainWindow.tsx) comes up and one click lets that run through.
+import { Check, Folder, KeyRound, SquareTerminal } from "@lucide/astro";
+import AppGlyph from "../AppGlyph.astro";
+import Stage from "./Stage.astro";
+import Win from "./Win.astro";
+import Vault from "./Vault.astro";
+---
+<Stage name="control" w={1160} h={490} label="Claude Code asks for the Stripe key and waits. You click Allow once in KeyHandoff and the test passes.">
+  <div class="pane ct-term" data-term>
+    <div class="pane-top"><i></i><i></i><i></i><span>Claude Code</span></div>
+    <p class="ct-you"><span data-type>run the checkout test</span></p>
+    <p data-call><em></em>Bash(node test.js)</p>
+    <p class="ct-state"><span class="ct-wait" data-wait>Waiting for you<i>.</i><i>.</i><i>.</i></span><span class="ct-done" data-done><Check size={22} />Test passed</span></p>
+  </div>
+  <Win class="ct-win" id="ct-win">
+    <Vault who="Ben" uid="ctl" dock={false} rows={[{ name: "Stripe" }, { name: "OpenAI" }]} />
+    <div class="sheet" data-screen="ask">
+      <div class="head"><AppGlyph base="window" mark="key" /><div><span class="lede">Claude Code wants a key</span><h3 class="display md">node test.js</h3></div></div>
+      <div class="facts">
+        <div class="fact"><SquareTerminal size={17} strokeWidth={1.75} /><span class="mono">node test.js</span></div>
+        <div class="fact"><Folder size={17} strokeWidth={1.75} /><span class="mono">~/shop</span></div>
+        <div class="fact on"><KeyRound size={17} strokeWidth={1.75} /><span>Stripe</span></div>
+      </div>
+      <span class="grow-space"></span>
+      <div class="btn-row"><span class="btn secondary">Deny</span><span class="btn secondary" data-once>Allow once</span><span class="btn primary grow">Allow for 30 minutes</span></div>
+    </div>
+  </Win>
+  <div class="kp-chip ct-chip" data-chip><span class="kp-ico"><KeyRound size={13} /></span><span>Stripe</span></div>
+</Stage>
+<script>import "../../scripts/control";</script>

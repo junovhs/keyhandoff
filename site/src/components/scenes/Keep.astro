@@ -1,0 +1,31 @@
+---
+// Import a .env: the real empty vault and ImportSheet (../../../../src/Visual.tsx).
+// Each value lifts out of the file, turns to ciphertext on the way and lands as a key.
+import { ArrowRight, Check, FileInput, KeyRound, ShieldCheck } from "@lucide/astro";
+import Stage from "./Stage.astro";
+import Win from "./Win.astro";
+import Vault from "./Vault.astro";
+const vars = [["STRIPE_KEY", "sk_test_51Nq8v"], ["OPENAI_KEY", "sk-proj-a8Kd2f"], ["GITHUB_TOKEN", "ghp_x7Qe92LmVt"]];
+---
+<Stage name="keep" w={1160} h={470} label="KeyHandoff imports a .env file. Each secret moves into the vault and the file keeps a handoff: pointer in its place.">
+  <svg class="sc-beams" viewBox="0 0 1160 470"><defs><linearGradient id="beam" gradientUnits="userSpaceOnUse" x1="300" x2="800" y1="0" y2="0"><stop stop-color="#ddd5ff" stop-opacity=".1" /><stop offset=".5" stop-color="#c4ece6" /><stop offset="1" stop-color="#f4d4e8" /></linearGradient></defs>{vars.map(() => <path pathLength="1" />)}</svg>
+  <div class="pane kp-file" data-file>
+    <div class="pane-top"><i></i><i></i><i></i><span>.env</span></div>
+    {vars.map(([name, value]) => <p><span>{name}=</span><span class="kp-slot"><b class="val" data-val>{value}</b><b class="ptr" data-ptr>{`handoff:${name}`}</b></span></p>)}
+  </div>
+  <Win class="kp-win" id="kp-win">
+    <main class="stage" data-screen="empty">
+      <div class="kp-empty"><h3 class="display sm">Your secure keys</h3><p class="lede">Keep your first key on this machine.</p></div>
+      <div class="import-start" data-import><FileInput size={22} /><span><strong>Import a .env file</strong><small>Seal its keys</small></span><ArrowRight size={16} /></div>
+    </main>
+    <Vault who="Ben" uid="keep" count={3} dock={false} rows={vars.map(([name]) => ({ name }))} />
+    <div class="sheet" data-screen="import">
+      <h3 class="display md">Seal these keys</h3>
+      <div class="checklist">{vars.map(([name]) => <div class="on tick"><span class="box"><Check size={14} strokeWidth={2.5} /></span><span class="mono var">{name}</span></div>)}</div>
+      <span class="grow-space"></span>
+      <div class="btn-row"><span class="btn secondary">Cancel</span><span class="btn primary grow" data-seal><ShieldCheck size={18} />Seal 3 keys</span></div>
+    </div>
+  </Win>
+  {vars.map(() => <div class="kp-chip" data-chip><span class="kp-ico"><KeyRound size={13} /></span><span data-text></span></div>)}
+</Stage>
+<script>import "../../scripts/keep";</script>

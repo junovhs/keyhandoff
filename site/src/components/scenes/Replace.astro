@@ -1,0 +1,29 @@
+---
+// Lee leaves the team folder (FolderTeamRows in ../../../../src/MainWindow.tsx). The old
+// key dies at the provider; the new one, caught by Safe Copy, goes to who's left.
+import AppIcon from "../AppIcon.astro";
+import AppPages from "../AppPages.astro";
+import Stage from "./Stage.astro";
+import Win from "./Win.astro";
+const KEY = "M28 8H92V60H72V78H90V90H72V98H90V112H48V60H28ZM50 24V44H70V24Z";
+const people = ["Ann", "Kai", "Lee"];
+---
+<Stage name="replace" w={1160} h={470} label="Lee is taken off the team. The old Stripe key stops working and the new one goes to Ann and Kai only.">
+  <svg class="sc-beams" viewBox="0 0 1160 470"><defs><linearGradient id="beam2" gradientUnits="userSpaceOnUse" x1="500" x2="860" y1="0" y2="0"><stop stop-color="#ddd5ff" /><stop offset=".5" stop-color="#c4ece6" /><stop offset="1" stop-color="#f4d4e8" /></linearGradient></defs>{people.map(() => <path pathLength="1" />)}</svg>
+  <Win class="rp-win" id="rp-win">
+    <div class="sheet" data-screen="team">
+      <h3 class="display md">Shop team</h3>
+      <div class="keys">
+        {people.map((p) => <div class="key-row" data-person={p}><span class="key-ico"><AppIcon name="user" /></span><span class="who"><span class="nm">{p}</span></span><span class="rp-x"><AppIcon name="close" />{p === "Lee" && <b data-sure>Take off Shop team?</b>}</span></div>)}
+      </div>
+      <div class="warning" data-warn><AppIcon name="alert" /><div><b>Replace with the provider: Stripe</b></div></div>
+    </div>
+    <div class="safe" data-screen="caught">
+      <div class="top"><AppIcon name="shield" /><b>Safe Copy</b></div>
+      <div class="safe-body"><div class="safe-stage"><AppPages mark="check" /><h3 class="display">Caught</h3><p class="sub">Clipboard wiped.</p></div><div class="below"><span class="btn primary" data-replace>Replace Stripe</span></div></div>
+    </div>
+  </Win>
+  {people.map((p, i) => <div class="rp-card" data-card style={`top:${i * 160}px`}><div class="rp-key" data-slot><svg class="us-key hollow" viewBox="26 6 68 108"><path d={KEY} /></svg><svg class="us-key old" data-old viewBox="26 6 68 108"><path d={KEY} /></svg></div><strong>{p}</strong></div>)}
+  {[0, 1].map(() => <div class="us-fly rp-new" data-new><svg class="us-key real" viewBox="26 6 68 108"><path fill="url(#us-pearl)" d={KEY} /></svg></div>)}
+</Stage>
+<script>import "../../scripts/replace";</script>

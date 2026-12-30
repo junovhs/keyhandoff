@@ -1,0 +1,14 @@
+---
+// One KeyHandoff window, drawn with the app's own stylesheet (.kh, see lib/app-css.mjs).
+interface Props { class?: string; id?: string }
+const { class: cls = "", id } = Astro.props;
+---
+<div class={`kh kwin ${cls}`} id={id} aria-hidden="true" inert>
+  <div class="app">
+    <header class="titlebar">
+      <svg class="logo" viewBox="28 8 64 104" height="22" width="13.5"><path fill-rule="evenodd" fill="currentColor" d="M28 8H92V60H72V78H90V90H72V98H90V112H48V60H28ZM50 24V44H70V24Z" /></svg>
+      <span class="name">KeyHandoff</span>
+    </header>
+    <slot />
+  </div>
+</div>

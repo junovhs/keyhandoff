@@ -3,8 +3,15 @@ import "../styles/site.css";
 import Icon from "../components/Icon.astro";
 import Logo from "../components/Logo.astro";
 import StrangeGlyph from "../components/StrangeGlyph.astro";
-import Journey from "../components/Journey.astro";
-import { FileCode, FileKey, Terminal, Bot, Users, Check, ArrowDown, KeyRound, LockKeyhole, Vault, ShieldCheck, IdCard, RotateCcw } from "@lucide/astro";
+import "../styles/scenes.css";
+import Handoff from "../components/scenes/Handoff.astro";
+import Keep from "../components/scenes/Keep.astro";
+import Use from "../components/scenes/Use.astro";
+import Control from "../components/scenes/Control.astro";
+import Replace from "../components/scenes/Replace.astro";
+import appCss from "../../../src/styles.css?raw";
+import { scopeAppCss } from "../lib/app-css.mjs";
+import { ArrowDown } from "@lucide/astro";
 import { getLatestRelease, formatSize, ALL_RELEASES } from "../lib/releases.mjs";
 
 const title = "KeyHandoff — API keys without the copy-paste.";
@@ -16,27 +23,12 @@ const release = await getLatestRelease();
 const MAKER = "https://strangesystems.dev";
 // The footer only links pages that exist on this site or in the repository.
 const FOOTER: { title: string; links: [string, string][] }[] = [
-  { title: "Learn", links: [["User manual", "/docs/"], ["Developer reference", "/docs/reference/"], ["Articles", "/articles/"]] },
+  { title: "Learn", links: [["User manual", "/docs/"], ["Developer reference", "/docs/reference/"], ["Windows Automations", "/docs/automations/"], ["Security limits", "/docs/limits/"], ["Articles", "/articles/"]] },
   { title: "Project", links: [["GitHub", GITHUB], ["Releases", ALL_RELEASES], ["Report a vulnerability", `${GITHUB}/security`]] },
 ];
 
 
-// The moving glyph represents the object that crosses each boundary.
-const routes = [
-  [FileCode, "Project", KeyRound, Vault, "Vault"],
-  [IdCard, "Ben", LockKeyhole, FileKey, "Ann"],
-  [Terminal, "Node.js", ShieldCheck, LockKeyhole, "Stripe"],
-  [Bot, "Agent", ShieldCheck, Terminal, "Test run"],
-  [Vault, "Keeper", LockKeyhole, Users, "Ben + Ann"],
-] as const;
-const steps = [
-  { id: "blind-spot", label: "Keep", icon: FileCode, title: "Get the secrets out of your .env.", copy: "Start with a project you already have. Import its keys into your local vault and replace the values with references. For a new key, arm Safe Copy before you copy it from the provider.", link: "Import a .env file", path: "import-env", from: "STRIPE_KEY=sk_test_••••", to: "STRIPE_KEY=handoff:Stripe", note: "The file holds a reference." },
-  { id: "team", label: "Send", icon: FileKey, title: "Send a key through Slack without putting the key in Slack.", copy: "You both install KeyHandoff. Ann sends you her card. Verify it with her, then send back an encrypted file in chat or email. The file opens once. Ann can keep the key.", link: "Send your first key", path: "send-a-key", from: "Ann → Ben    Ann’s card", to: "Ben → Ann    Key for Ann.handoff", note: "Sealed for Ann" },
-  { id: "code", label: "Use", icon: Terminal, title: "Run the project without pasting a key.", copy: "Connect a name in your project to a key in your vault. Check the request before you approve it. Supported programs can use a stand-in. Other programs receive the real value.", link: "Check runtime support", path: "keyhandoff-run", from: "keyhandoff run -- node test.js", to: "STRIPE_KEY   →   Stand-in", note: "Node.js · Stripe test passed" },
-  { id: "agents", label: "Control", icon: Bot, title: "Let AI write your code. You decide when it gets your keys.", copy: "Review the command, folder and keys a coding agent requests through KeyHandoff. Allow one run or grant a verified session temporary access. Check the scope before you agree.", link: "Review program access", path: "allowing-programs", from: "Claude Code · ~/shop", to: "node test.js    ·    STRIPE_KEY", note: "Allowed once" },
-  { id: "replace", label: "Replace", icon: Users, title: "Someone left the team. Time to rotate.", copy: "Remove them from the team, rotate the key at the provider and share the replacement through a folder you already use. Removing someone can’t revoke a key they already received.", link: "Manage a team folder", path: "team-folders", from: "Shop team    Ben · Ann · Lee", to: "New version    Ben · Ann", note: "Lee excluded from the next version" },
-];
-
+const APP_CSS = scopeAppCss(appCss);
 ---
 <!doctype html>
 <html lang="en">
@@ -53,23 +45,24 @@ const steps = [
     <meta name="twitter:card" content="summary_large_image" />
     <link rel="icon" type="image/png" href="/favicon.png" />
     <link rel="canonical" href="https://keyhandoff.dev/" />
+    <style is:inline set:html={APP_CSS}></style>
 
   </head>
-  <body>
+  <body class="cx">
     <div class="glow" aria-hidden="true"></div>
 
     <nav class="nav">
       <div class="wrap nav-in">
         <div class="lockup">
-          <a class="lockup-mark" href="/" aria-label="KeyHandoff home"><Logo height={62} /></a>
+          <a class="lockup-mark" href="/" aria-label="KeyHandoff home"><Logo height={44} /></a>
           <div class="lockup-words">
             <a class="lockup-name" href="/">KeyHandoff</a>
             <a class="byline" href={MAKER}>by strange systems</a>
           </div>
         </div>
         <span class="sp"></span>
-        <a class="l hide-s" href="#blind-spot">How it works</a>
-        <a class="l hide-s" href="#agents">AI agents</a>
+        <a class="l hide-s" href="#keep">How it works</a>
+        <a class="l hide-s" href="#control">AI agents</a>
         <a class="l" href="#download">Download</a>
         <a class="l" href="/docs/">Docs</a>
         <a class="l hide-s" href="/docs/reference/">Reference</a>
@@ -78,60 +71,41 @@ const steps = [
     </nav>
 
     <main>
-      <header class="wrap hero">
-        <div class="hero-copy">
-          <h1>API keys without<br /><span class="pearl-text">the copy-paste.</span></h1>
-          <p>Keep your secrets on your computer. Send them to teammates. Let your code use them. Decide when AI agents get access.</p>
-          <div class="cta">
-            <a class="btn primary" href="#download"><Icon name="down" />Download KeyHandoff</a>
-            <a class="btn secondary" href="#blind-spot">See how it works <ArrowDown size={16}/></a>
-          </div>
-          <small>Free and open source. No account. No server to run.</small>
+      <header class="cx-hero">
+        <h1>API keys without <span class="pearl-text">the copy-paste.</span></h1>
+        <p>Kept on your computer. Sent sealed. Free and open source.</p>
+        <div class="cta">
+          <a class="btn primary" href="#download"><Icon name="down" />Download</a>
+          <a class="btn secondary" href="#keep">See how it works <ArrowDown size={16}/></a>
         </div>
-        <Journey />
+        <Handoff />
       </header>
-      <div class="wrap platforms">Windows <span>·</span> macOS <span>·</span> Linux</div>
-      <div class="wrap chapters">
-        {steps.map(({id, label, icon: Glyph, title, copy, path, link, from, to, note}, index) => {
-          const [Source, left, ObjectIcon, Destination, right] = routes[index];
-          return (
-          <section id={id} class="chapter">
-            <div>
-              <div class="eyebrow">0{index+1} / {label}</div>
-              <h2>{title}</h2>
-              <p>{copy}</p>
-              <a href={`/docs/${path}/`}>{link} <span aria-hidden="true">→</span></a>
-            </div>
-            <div class="example">
-              <div class="bar"><Glyph size={20}/>{label} a key
-                <button class="replay" aria-label={`Replay ${label} animation`} hidden><RotateCcw size={16}/></button>
-              </div>
-              <div class="route" aria-hidden="true">
-                <span><Source/>{left}</span>
-                <div><i><ObjectIcon size={19}/></i></div>
-                <span><Destination/>{right}</span>
-              </div>
-              <code>{from}</code>
-              <ArrowDown class="flow" size={20}/>
-              <code>{to}</code>
-              <div class="result"><Check size={18}/>{note}</div>
-            </div>
-          </section>
-          );
-        })}
-      </div>
-      <section class="wrap more" id="built-in">
-        <div id="automations">
-          <h2>Working after hours?</h2>
-          <p>On Windows, review a scheduled PowerShell job and choose the keys it can use while your vault is locked.</p>
-          <a href="/docs/automations/">Set up Automations →</a>
-        </div>
-        <div>
-          <h2>Where does the real key go?</h2>
-          <p>See what the vault protects, when a program receives a real value and what changes if your computer is compromised.</p>
-          <a href="/docs/limits/">Read the security limits →</a>
-        </div>
+
+      <section class="cx-sec" id="keep">
+        <h2>Get the secrets <span class="pearl-text">out of your .env.</span></h2>
+        <Keep />
+        <a class="more-link" href="/docs/import-env/">Import a .env file</a>
       </section>
+
+      <section class="cx-sec" id="use">
+        <h2>Run your code. <span class="pearl-text">Never paste a key.</span></h2>
+        <Use />
+        <a class="more-link" href="/docs/keyhandoff-run/">Which programs get a stand-in</a>
+      </section>
+
+      <section class="cx-sec" id="control">
+        <h2>AI asks. <span class="pearl-text">You decide.</span></h2>
+        <Control />
+        <a class="more-link" href="/docs/allowing-programs/">How access works</a>
+      </section>
+
+      <section class="cx-sec" id="replace">
+        <h2>Someone left. <span class="pearl-text">Swap the key.</span></h2>
+        <Replace />
+        <p class="fine">Rotate it at the provider first. That kills the old one.</p>
+        <a class="more-link" href="/docs/team-folders/">Manage a team</a>
+      </section>
+
     <section class="wrap end" id="download" data-release-tag={release?.tag}>
       <span class="tile lg" data-home><Logo height={42} /></span>
       <h2>Start with <span class="pearl-text">one key.</span></h2>
@@ -195,22 +169,5 @@ const steps = [
       </div>
     </footer>
 
-    <script>
-      const observer = new IntersectionObserver(entries => {
-        for (const entry of entries) if (entry.isIntersecting) {
-          entry.target.classList.add("seen");
-          observer.unobserve(entry.target);
-        }
-      }, {threshold: 0.45});
-      document.querySelectorAll(".example").forEach(el => {
-        const replay = el.querySelector<HTMLButtonElement>(".replay")!;
-        replay.hidden = false;
-        replay.onclick = () => el.getAnimations({subtree:true}).forEach(animation => {
-          animation.currentTime = 0;
-          animation.play();
-        });
-        observer.observe(el);
-      });
-    </script>
   </body>
 </html>

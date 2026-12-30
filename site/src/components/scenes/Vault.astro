@@ -1,0 +1,30 @@
+---
+// The app's home screen (Home in ../../../../src/MainWindow.tsx).
+import { ArrowUpRight, IdCard, KeyRound, Plus, Search, Send, Settings } from "@lucide/astro";
+interface Row { name: string; meta?: string; class?: string }
+interface Props { who: string; rows: Row[]; count?: number; uid: string; dock?: boolean; actions?: boolean }
+const { who, rows, count = rows.length, uid, dock = true, actions = true } = Astro.props;
+---
+<main class="stage" data-screen="home">
+  <div class="vault-heading">
+    <svg class="vault-mark" viewBox="0 0 32 32" width="34" height="34"><defs><linearGradient id={`vp-${uid}`} x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ddd5ff" /><stop offset=".4" stop-color="#c4ece6" /><stop offset=".75" stop-color="#f4d4e8" /><stop offset="1" stop-color="#d3cdff" /></linearGradient></defs><path d="M16 3.5 26 7.25v7.6c0 6.4-4.2 11.3-10 13.65C10.2 26.15 6 21.25 6 14.85v-7.6Z" fill="none" stroke={`url(#vp-${uid})`} stroke-width="1.7" stroke-linejoin="round" /><circle cx="16" cy="14.25" r="2.4" fill="#f2f0fa" /><path d="M14.9 15.6h2.2l.7 4.9h-3.6Z" fill="#f2f0fa" /></svg>
+    <div><h3 class="display sm">Your secure keys</h3><p class="lede"><span data-count>{count} {count === 1 ? "key" : "keys"}</span> sealed on this machine</p></div>
+  </div>
+  {actions && <div class="btn-row vault-actions">
+    <span class="btn primary grow"><Plus size={17} />Add a key</span>
+    <span class="btn secondary grow" data-send><Send size={16} />Send a key</span>
+  </div>}
+  <div class="vault">
+    <div class="search"><Search size={15} /><span class="ph">Search keys</span></div>
+    <div class="key-ledger">
+      {rows.map((r) => (
+        <div class={`ledger-row ${r.class ?? ""}`} data-row={r.name}><span class="ledger-key"><KeyRound size={13} /></span><span class="ledger-name mono">{r.name}</span>{r.meta && <span class="row-meta">{r.meta}</span>}</div>
+      ))}
+    </div>
+  </div>
+  {dock && <footer class="identity-dock">
+    <span class="pocket-card"><IdCard /><span>Share my card<small>.handoff file</small></span><ArrowUpRight size={14} /></span>
+    <strong class="dock-name">{who}</strong>
+    <span class="dock-settings"><Settings /></span>
+  </footer>}
+</main>

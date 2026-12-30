@@ -1,0 +1,60 @@
+---
+// The hero scene: Ben sends Ann a key through Slack. One key row lifts out of Ben's
+// window, folds into a sealed card, is only ciphertext inside Slack, and lands as a
+// row in Ann's window. scripts/handoff.ts drives every frame from one clock.
+import { IdCard, KeyRound } from "@lucide/astro";
+import AppIcon from "../AppIcon.astro";
+import AppGlyph from "../AppGlyph.astro";
+import Stage from "./Stage.astro";
+import Win from "./Win.astro";
+import Vault from "./Vault.astro";
+const keys = ["Stripe", "OpenAI"];
+---
+<Stage name="handoff" w={1240} h={524} label="Ben seals a Stripe key for Ann in KeyHandoff and drops it into Slack. Slack only holds encrypted bytes. Ann's KeyHandoff opens it and keeps the key.">
+      <div class="sc-rail"><i></i></div>
+
+      <Win class="sc-ben" id="sc-ben">
+        <Vault who="Ben" uid="ben" rows={keys.map((name) => ({ name }))} />
+        <div class="sheet" data-screen="send">
+          <div class="ttl"><h3 class="display md">Send to Ann</h3><p class="lede">Which key?</p></div>
+          <div class="keys">
+            {keys.map((k, i) => <div class="key-row contact send-choice" data-pick={i === 0 ? "" : undefined}><span class="key-ico"><AppIcon name="key" /></span><span class="who"><span class="nm">{k}</span><span class="meta">Yours</span></span></div>)}
+          </div>
+          <span class="grow-space"></span>
+          <div class="btn-row"><span class="btn secondary">Back</span><span class="btn primary grow" data-seal>Seal Stripe for Ann</span></div>
+        </div>
+        <div class="safe sealed" data-screen="sealed">
+          <div class="top"><AppIcon name="shield" /><b>Send a key</b><span>for Ann</span></div>
+          <div class="safe-body"><div class="safe-stage"><div class="slot" data-slot-ben></div><h3 class="display">Sealed</h3><p class="sub">Only Ann can open it.</p></div></div>
+        </div>
+      </Win>
+
+      <div class="sc-chat" data-chat>
+        <div class="sc-chat-top"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 4 7 20M17 4l-2 16M4 9h17M3 15h17" /></svg>Slack</div>
+        <div class="sc-msg"><b class="av ann">A</b><div><strong>Ann</strong><p>Can you send me the Stripe key?</p></div></div>
+        <div class="sc-msg two" data-reply><b class="av">B</b><div><strong>Ben</strong><div class="slot" data-slot-chat></div></div></div>
+        <canvas data-bytes></canvas>
+        <div class="sc-spec">X25519 · ChaCha20-Poly1305</div>
+      </div>
+
+      <Win class="sc-ann" id="sc-ann">
+        <Vault who="Ann" uid="ann" rows={[{ name: "Stripe", meta: "From Ben", class: "new" }, { name: "Figma" }]} />
+        <div class="sheet" data-screen="accept">
+          <div class="head"><AppGlyph mark="check" size={58} /><div><span class="lede">Ben sent you a key</span><h3 class="display md">Stripe</h3></div></div>
+          <div class="keep-buttons"><span class="kb"><AppIcon name="once" />Use once</span><span class="kb"><AppIcon name="calendar" />Keep 30 days</span><span class="kb" data-keep><AppIcon name="forever" />Keep forever</span></div>
+          <div class="slot" data-slot-ann></div>
+        </div>
+      </Win>
+
+      <div class="kh sc-fly" data-fly>
+        <div class="card-file key-card" data-card>
+          <div class="fly-row"><span class="ledger-key"><KeyRound size={13} /></span><span class="mono">Stripe</span></div>
+          <div class="fly-card"><span class="key-card-mark"><IdCard size={30} strokeWidth={1.5} /><KeyRound size={15} strokeWidth={2.2} /></span><span><strong>Key for Ann</strong><small>Key for Ann.handoff</small></span></div>
+        </div>
+      </div>
+
+      <div class="sc-step s1" data-step><i></i>Ben seals it</div>
+      <div class="sc-step s2" data-step><i></i>Slack sees noise</div>
+      <div class="sc-step s3" data-step><i></i>Ann has it</div>
+</Stage>
+<script>import "../../scripts/handoff";</script>
