@@ -8,7 +8,7 @@ import Win from "./Win.astro";
 const KEY = "M28 8H92V60H72V78H90V90H72V98H90V112H48V60H28ZM50 24V44H70V24Z";
 const people = ["Ann", "Kai", "Lee"];
 ---
-<Stage name="replace" w={1160} h={470} label="Lee is taken off the team. The old Stripe key stops working and the new one goes to Ann and Kai only.">
+<Stage name="replace" w={1160} h={470} beats={[["Lee is off the team", 0], ["The old key dies", 2.85], ["The team gets a new one", 3.8]]} label="Lee is taken off the team. The old Stripe key stops working and the new one goes to Ann and Kai only.">
   <svg class="sc-beams" viewBox="0 0 1160 470"><defs><linearGradient id="beam2" gradientUnits="userSpaceOnUse" x1="500" x2="860" y1="0" y2="0"><stop stop-color="#ddd5ff" /><stop offset=".5" stop-color="#c4ece6" /><stop offset="1" stop-color="#f4d4e8" /></linearGradient></defs>{people.map(() => <path pathLength="1" />)}</svg>
   <Win class="rp-win" id="rp-win">
     <div class="sheet" data-screen="team">

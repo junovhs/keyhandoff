@@ -1,5 +1,6 @@
 ---
 import "../styles/site.css";
+import Guilloche from "../components/Guilloche.astro";
 import Icon from "../components/Icon.astro";
 import Logo from "../components/Logo.astro";
 import StrangeGlyph from "../components/StrangeGlyph.astro";
@@ -50,6 +51,7 @@ const APP_CSS = scopeAppCss(appCss);
   </head>
   <body class="cx">
     <div class="glow" aria-hidden="true"></div>
+    <div class="rails" aria-hidden="true"></div>
 
     <nav class="nav">
       <div class="wrap nav-in">
@@ -72,6 +74,7 @@ const APP_CSS = scopeAppCss(appCss);
 
     <main>
       <header class="cx-hero">
+        <Guilloche a={12} b={5} />
         <h1>API keys without <span class="pearl-text">the copy-paste.</span></h1>
         <p>Kept on your computer. Sent sealed. Free and open source.</p>
         <div class="cta">
@@ -82,24 +85,28 @@ const APP_CSS = scopeAppCss(appCss);
       </header>
 
       <section class="cx-sec" id="keep">
+        <Guilloche a={9} b={4} side="right" />
         <h2>Get the secrets <span class="pearl-text">out of your .env.</span></h2>
         <Keep />
         <a class="more-link" href="/docs/import-env/">Import a .env file</a>
       </section>
 
       <section class="cx-sec" id="use">
+        <Guilloche a={16} b={3} side="center" />
         <h2>Run your code. <span class="pearl-text">Never paste a key.</span></h2>
         <Use />
         <a class="more-link" href="/docs/keyhandoff-run/">Which programs get a stand-in</a>
       </section>
 
       <section class="cx-sec" id="control">
+        <Guilloche a={7} b={11} side="left" />
         <h2>AI asks. <span class="pearl-text">You decide.</span></h2>
         <Control />
         <a class="more-link" href="/docs/allowing-programs/">How access works</a>
       </section>
 
       <section class="cx-sec" id="replace">
+        <Guilloche a={14} b={6} side="right" />
         <h2>Someone left. <span class="pearl-text">Swap the key.</span></h2>
         <Replace />
         <p class="fine">Rotate it at the provider first. That kills the old one.</p>

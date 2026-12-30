@@ -52,22 +52,59 @@ export interface Scene {
   focus: (t: number) => number;
   /** Extra limit on the stage's scale. */
   fit?: () => number;
+  /** Empty stage pixels above the windows, which the beat bar takes over. */
+  lead?: number;
   measure: (rect: (el: HTMLElement) => Rect, scale: number) => void;
   draw: (t: number, stage: HTMLElement) => void;
 }
 
+/** Seconds before t = 0 in which a scene lights up, so its start is never missed. */
+const CUE = 1;
 const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
 const seeks: Record<string, (t: number) => void> = {};
 // For checking a single frame: seekScene.handoff(6.2)
 Object.assign(window, { seekScene: seeks });
+
+/* One scene plays at a time: the one nearest the middle of the window, once scrolling
+   has settled. It starts at its beginning, plays through and rests on its ending.
+   A scene that has left the window is rewound, ready to be met again. */
+interface Player { root: HTMLElement; seen: () => { share: number; off: number }; begin: () => void; sleep: () => void; rewind: () => void; awake: (on: boolean) => void }
+const players: Player[] = [];
+let active: Player | undefined;
+function direct() {
+  let best: Player | undefined, near = Infinity;
+  for (const p of players) {
+    const { share, off } = p.seen();
+    p.awake(share > 0);
+    if (!share) { p.rewind(); if (active === p) active = undefined; }
+    if (share >= .6 && off < near) { best = p; near = off; }
+  }
+  if (!best || best === active) return;
+  active?.sleep(); active = best; best.begin();
+}
+/* Stop near a scene and the page carries on the last little way to its middle. It only
+   ever continues in the direction you were going, so it can't pull you back. */
+let heading = 0, was = scrollY, glided = false;
+function ease() {
+  const section = active?.root.closest("section");
+  if (reduced || glided || !section || innerWidth < 861 || innerHeight < 700) return;
+  const r = section.getBoundingClientRect(), off = (r.top + r.bottom - innerHeight - 76) / 2;
+  if (off * heading > 12 && Math.abs(off) < innerHeight * .24) { glided = true; scrollBy({ top: off, behavior: "smooth" }); }
+}
+let settle = 0;
+const soon = () => { clearTimeout(settle); settle = window.setTimeout(() => { direct(); ease(); }, 130); };
+addEventListener("scroll", () => { heading = Math.sign(scrollY - was) || heading; was = scrollY; soon(); }, { passive: true });
+for (const kind of ["wheel", "touchmove", "keydown", "pointerdown"]) addEventListener(kind, () => { glided = false; }, { passive: true });
+addEventListener("resize", soon);
 
 export function play(name: string, make: ($: <T extends Element = HTMLElement>(s: string) => T, all: (s: string) => HTMLElement[]) => Scene) {
   const root = document.querySelector<HTMLElement>(`[data-scene="${name}"]`);
   if (!root) return;
   const $ = <T extends Element = HTMLElement>(s: string) => root.querySelector<T>(s)!;
   const scene = make($, (s) => [...root.querySelectorAll<HTMLElement>(s)]);
-  const stage = $("[data-stage]"), view = $(".sc-view"), button = $<HTMLButtonElement>("[data-pause]");
-  const W = stage.offsetWidth, H = stage.offsetHeight;
+  const stage = $("[data-stage]"), view = $(".sc-view"), button = $<HTMLButtonElement>("[data-pause]"), scan = $("[data-scan]");
+  const bar = $("[data-beats]"), beats = [...bar.querySelectorAll<HTMLButtonElement>("button")], at = beats.map((b) => Number(b.dataset.at));
+  const W = stage.offsetWidth, H = stage.offsetHeight, stop = scene.end - .6;
   let scale = 1, camera = false;
   /** Where an element sits on the stage, ignoring every transform. */
   const rect = (el: HTMLElement): Rect => {
@@ -78,35 +115,64 @@ export function play(name: string, make: ($: <T extends Element = HTMLElement>(s
   const measure = () => {
     const w = view.clientWidth;
     camera = w < 760;
-    scale = camera ? Math.min(1, w / scene.narrow) : Math.min(w / W, scene.fit?.() ?? 1.08);
-    view.style.height = `${H * scale}px`;
+    scale = camera ? Math.min(1, w / scene.narrow) : Math.min(w / W, scene.fit?.() ?? clamp((innerHeight - 366) / H, .74, 1.08));
+    view.style.height = `${H * scale}px`; view.style.marginTop = `${-(scene.lead ?? 0) * scale}px`;
+    root.style.setProperty("--stage", `${camera ? w - 40 : W * scale}px`);
     scene.measure(rect, scale);
   };
   const tilt = [0, 0], aim = [0, 0];
-  let t = 0, last = 0, paused = reduced, onScreen = false, raf = 0;
+  let t = -CUE, last = 0, running = false, held = reduced, awake = false, jumped = -9, raf = 0;
   const draw = () => {
-    scene.draw(t, stage);
-    stage.style.opacity = `${Math.min(seg(t, 0, .5), 1 - seg(t, scene.end - .5, scene.end))}`;
+    scene.draw(Math.max(0, t), stage);
+    // Waiting scenes stand dim. The start is a line of light that crosses and switches them on.
+    stage.style.opacity = `${mix(.34, 1, seg(t, -CUE + .15, -.1)) * mix(.45, 1, clamp((t - jumped) / .3))}`;
+    const pass = clamp((t + CUE) / CUE);
+    scan.style.transform = `translateX(${mix(-40, W + 40, soft(pass))}px)`; scan.style.opacity = `${Math.sin(Math.PI * pass)}`;
+    beats.forEach((b, i) => {
+      const to = at[i + 1] ?? stop, k = clamp((t - at[i]) / (to - at[i])), on = t >= at[i] && (t < to || i === beats.length - 1);
+      b.style.setProperty("--p", `${k}`); b.style.setProperty("--new", `${on ? 1 - clamp((t - at[i]) / .7) : 0}`);
+      if (b.hasAttribute("aria-current") !== on) on ? b.setAttribute("aria-current", "step") : b.removeAttribute("aria-current");
+    });
     stage.style.transform = camera
-      ? `translateX(${view.clientWidth / 2 - scene.focus(t) * scale}px) scale(${scale})`
+      ? `translateX(${view.clientWidth / 2 - scene.focus(Math.max(0, t)) * scale}px) scale(${scale})`
       : `translateX(${(view.clientWidth - W * scale) / 2}px) scale(${scale}) perspective(2200px) rotateX(${tilt[1]}deg) rotateY(${tilt[0]}deg)`;
+  };
+  const label = () => {
+    const state = running ? "playing" : t >= stop ? "done" : "paused";
+    button.dataset.state = state; button.setAttribute("aria-label", state === "playing" ? "Pause animation" : state === "done" ? "Replay animation" : "Play animation");
   };
   const frame = (now: number) => {
     const dt = Math.min(.05, (now - last) / 1000); last = now;
-    if (!paused) t = (t + dt) % scene.end;
+    if (running && (t += dt) >= stop) { t = stop; running = false; label(); }
     tilt[0] += (aim[0] - tilt[0]) * .06; tilt[1] += (aim[1] - tilt[1]) * .06;
     draw();
-    raf = onScreen && (!paused || Math.abs(aim[0] - tilt[0]) + Math.abs(aim[1] - tilt[1]) > .01) ? requestAnimationFrame(frame) : 0;
+    raf = awake && (running || Math.abs(aim[0] - tilt[0]) + Math.abs(aim[1] - tilt[1]) > .01) ? requestAnimationFrame(frame) : 0;
   };
-  const wake = () => { if (!raf && onScreen) { last = performance.now(); raf = requestAnimationFrame(frame); } };
-  const label = () => { button.setAttribute("aria-label", paused ? "Play animation" : "Pause animation"); button.toggleAttribute("data-paused", paused); };
-  button.onclick = () => { paused = !paused; if (!paused && t === scene.still) t = 0; label(); wake(); };
-  label();
-  seeks[name] = (at) => { paused = true; label(); t = at; draw(); };
+  const wake = () => { if (!raf && awake) { last = performance.now(); raf = requestAnimationFrame(frame); } };
+  const run = (on: boolean) => { running = on; label(); wake(); };
+  const me: Player = {
+    root,
+    seen() { const r = view.getBoundingClientRect(), top = 76, seen = Math.min(r.bottom, innerHeight) - Math.max(r.top, top); return { share: Math.max(0, seen) / Math.min(r.height, innerHeight - top), off: Math.abs((r.top + r.bottom - innerHeight - top) / 2) }; },
+    begin() { if (!held && t < stop) run(true); },
+    sleep() { if (running) run(false); },
+    rewind() { if (reduced || t === -CUE) return; t = -CUE; held = false; running = false; label(); draw(); },
+    awake(on) { awake = on; if (on) wake(); },
+  };
+  /** The reader took over: this scene plays from here, whatever is centred. */
+  const from = (to: number) => { if (active !== me) active?.sleep(); active = me; awake = true; held = false; t = to; run(true); };
+  button.onclick = () => { if (running) { held = true; run(false); } else from(t >= stop || (reduced && t === scene.still) ? -CUE : t); };
+  beats.forEach((b, i) => (b.onclick = () => {
+    // Without motion a beat shows how it ends.
+    if (reduced) { t = (at[i + 1] ?? scene.still + .05) - .05; label(); draw(); return; }
+    jumped = at[i]; from(i ? at[i] : -CUE);
+  }));
+  seeks[name] = (to) => { held = true; running = false; jumped = -9; t = to; label(); draw(); };
   if (!reduced) addEventListener("pointermove", (e) => { if (e.pointerType !== "mouse") return; aim[0] = (e.clientX / innerWidth - .5) * 3.2; aim[1] = -(e.clientY / innerHeight - .5) * 2.2; wake(); }, { passive: true });
   document.fonts.ready.then(() => {
-    t = reduced ? scene.still : 0;
+    if (reduced) t = scene.still;
+    label();
     new ResizeObserver(() => { measure(); draw(); }).observe(view);
-    new IntersectionObserver(([e]) => { onScreen = e.isIntersecting; wake(); }, { threshold: .3 }).observe(root);
+    addEventListener("resize", () => { measure(); draw(); });
+    players.push(me); soon();
   });
 }

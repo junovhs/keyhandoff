@@ -1,16 +1,21 @@
 ---
-// A scene's fixed-size stage: dot grid, cursor, pause button. scripts/scene.ts runs it.
-import { Pause, Play } from "@lucide/astro";
-interface Props { name: string; label: string; w: number; h: number }
-const { name, label, w, h } = Astro.props;
+// A scene: its beats (progress you can click), its fixed-size stage, and one
+// button that pauses or replays. scripts/scene.ts runs it.
+import { Pause, Play, RotateCcw } from "@lucide/astro";
+interface Props { name: string; label: string; w: number; h: number; beats: [name: string, at: number][]; columns?: string }
+const { name, label, w, h, beats, columns } = Astro.props;
 ---
 <div class={`sc sc-${name}`} data-scene={name}>
+  <div class:list={["sc-beats", { spread: columns }]} data-beats role="group" aria-label="Animation steps" style={columns && `--columns:${columns}`}>
+    {beats.map(([text, at]) => <button type="button" data-at={at}><span>{text}</span><i></i></button>)}
+  </div>
   <div class="sc-view" role="img" aria-label={label} style={`height:${h}px`}>
     <div class="sc-stage" data-stage style={`width:${w}px;height:${h}px`}>
       <div class="sc-grid"></div><div class="sc-grid lit"></div>
       <slot />
       <svg class="sc-cursor" data-cursor viewBox="0 0 16 22" width="24" height="33"><path d="M1 1v17l4.5-4.2 3 6.7 3-1.4-3-6.6H14z" /></svg>
+      <div class="sc-scan" data-scan></div>
     </div>
   </div>
-  <button class="sc-pause" data-pause aria-label="Pause animation"><Pause size={15} /><Play size={15} /></button>
+  <button type="button" class="sc-pause" data-pause data-state="paused" aria-label="Play animation"><Pause size={15} /><Play size={15} /><RotateCcw size={15} /><span>Replay</span></button>
 </div>

@@ -5,11 +5,8 @@ import Stage from "./Stage.astro";
 import Win from "./Win.astro";
 const KEY = "M28 8H92V60H72V78H90V90H72V98H90V112H48V60H28ZM50 24V44H70V24Z";
 ---
-<Stage name="use" w={1160} h={450} label="A program sends a stand-in key. KeyHandoff swaps in the real key on the way out, and only Stripe receives it.">
+<Stage name="use" w={1160} h={450} beats={[["Code gets a stand-in", 0], ["KeyHandoff swaps it", 2.7], ["Stripe gets the key", 4.4]]} columns="300fr 110fr 340fr 110fr 300fr" label="A program sends a stand-in key. KeyHandoff swaps in the real key on the way out, and only Stripe receives it.">
   <div class="us-wire"></div><div class="us-wire hot" data-hot></div>
-  <div class="sc-step u1" data-step><i></i>Code gets a stand-in</div>
-  <div class="sc-step u2" data-step><i></i>KeyHandoff swaps it</div>
-  <div class="sc-step u3" data-step><i></i>Stripe gets the key</div>
   <div class="pane us-pane us-code" data-col>
     <div class="pane-top"><i></i><i></i><i></i><span>Terminal</span></div>
     <p><span data-type>keyhandoff run -- node test.js</span></p>

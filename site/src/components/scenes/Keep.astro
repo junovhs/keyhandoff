@@ -7,7 +7,7 @@ import Win from "./Win.astro";
 import Vault from "./Vault.astro";
 const vars = [["STRIPE_KEY", "sk_test_51Nq8v"], ["OPENAI_KEY", "sk-proj-a8Kd2f"], ["GITHUB_TOKEN", "ghp_x7Qe92LmVt"]];
 ---
-<Stage name="keep" w={1160} h={470} label="KeyHandoff imports a .env file. Each secret moves into the vault and the file keeps a handoff: pointer in its place.">
+<Stage name="keep" w={1160} h={470} beats={[["Pick the file", 0], ["Seal the keys", 1.35], ["Secrets are out", 2.95]]} label="KeyHandoff imports a .env file. Each secret moves into the vault and the file keeps a handoff: pointer in its place.">
   <svg class="sc-beams" viewBox="0 0 1160 470"><defs><linearGradient id="beam" gradientUnits="userSpaceOnUse" x1="300" x2="800" y1="0" y2="0"><stop stop-color="#ddd5ff" stop-opacity=".1" /><stop offset=".5" stop-color="#c4ece6" /><stop offset="1" stop-color="#f4d4e8" /></linearGradient></defs>{vars.map(() => <path pathLength="1" />)}</svg>
   <div class="pane kp-file" data-file>
     <div class="pane-top"><i></i><i></i><i></i><span>.env</span></div>

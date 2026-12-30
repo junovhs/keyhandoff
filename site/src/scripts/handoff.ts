@@ -1,7 +1,7 @@
 // The hero scene: Ben sends Ann a key through Slack.
 import { type Point, type Rect, between, clamp, glide, hash, hex, io, mix, play, point, press, seg, show, spot, win } from "./scene";
 
-play("handoff", ($, all) => {
+play("handoff", ($) => {
 const ben = $("#sc-ben"), ann = $("#sc-ann"), chat = $("[data-chat]");
 const screens = {
   benHome: $("#sc-ben [data-screen=home]"), send: $("[data-screen=send]"), sealed: $("[data-screen=sealed]"),
@@ -11,7 +11,7 @@ const fly = $("[data-fly]"), card = $("[data-card]"), flyRow = $(".fly-row"), fl
 const cursor = $<SVGElement>("[data-cursor]"), canvas = $<HTMLCanvasElement>("[data-bytes]"), ctx = canvas.getContext("2d")!;
 const sendBtn = $("[data-send]"), pick = $("[data-pick]"), sealBtn = $("[data-seal]"), keep = $("[data-keep]");
 const newRow = $("#sc-ann .ledger-row.new"), count = $("#sc-ann [data-count]"), reply = $("[data-reply]");
-const steps = all("[data-step]"), railLit = $(".sc-rail i");
+const railLit = $(".sc-rail i");
 
 const END = 14.4;
 const ROW_H = 44;
@@ -129,8 +129,6 @@ function draw(t: number, stage: HTMLElement) {
   const all = seg(t, 11.3, 12.1);
   const f = [1 - seg(t, 5.3, 6.1), win(t, 5, 5.7, 7.6, 8.4), seg(t, 7.7, 8.4)];
   [ben, chat, ann].forEach((el, i) => el.style.setProperty("--on", `${Math.max(f[i], all)}`));
-  const spans = [[0, 5.2], [5.2, 7.7], [7.7, 11.3]];
-  steps.forEach((el, i) => { el.style.setProperty("--on", `${Math.max(f[i], all)}`); el.style.setProperty("--p", `${clamp((t - spans[i][0]) / (spans[i][1] - spans[i][0]))}`); });
 
   // The key is the light source: the grid and the rail answer to where it is.
   const lx = visible ? c.x + c.w / 2 : t < 5 ? mix(R.row.x + 170, R.ben.x + 118, seg(t, 3, 4)) : R.land.x + 160;
@@ -141,7 +139,7 @@ function draw(t: number, stage: HTMLElement) {
 }
 
 return {
-  end: END, still: 12.6, narrow: 380, draw,
+  end: END, still: 12.6, narrow: 380, lead: 64, draw,
   // On a laptop the whole scene fits under the headline.
   fit: () => Math.min(1.2, Math.max(.86, (innerHeight - 366) / 524)),
   focus: (t) => mix(mix(170, 620, seg(t, 5, 6.3, io)), 1070, seg(t, 7.35, 8.6, io)),

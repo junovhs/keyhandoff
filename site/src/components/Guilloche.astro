@@ -1,0 +1,12 @@
+---
+// The engraved line work on banknotes and passports, a few percent off black.
+// Each section gets its own figure from its own numbers.
+interface Props { a: number; b: number; side?: "left" | "right" | "center" }
+const { a, b, side = "center" } = Astro.props;
+const N = 900, rings = [0, 1, 2, 3, 4, 5, 6];
+const path = (r: number) => Array.from({ length: N + 1 }, (_, i) => {
+  const u = (i / N) * Math.PI * 2, d = 300 + r * 22 + (70 - r * 5) * Math.sin(a * u + r * .42) + 34 * Math.cos(b * u - r * .3);
+  return `${i ? "L" : "M"}${(500 + d * Math.cos(u)).toFixed(1)} ${(500 + d * Math.sin(u)).toFixed(1)}`;
+}).join("") + "Z";
+---
+<svg class={`engrave ${side}`} viewBox="0 0 1000 1000" aria-hidden="true">{rings.map((r) => <path d={path(r)} />)}</svg>

@@ -3,7 +3,18 @@
 .cx .lockup-name { font-size: 26px; } .cx .byline { font-size: 13px; }
 .cx .glow { height: 1000px; background: radial-gradient(1100px 620px at 50% 46%, rgba(190, 178, 255, .11), transparent 70%); }
 .cx main { overflow: clip; }
-.cx-hero { text-align: center; padding: 44px 0 90px; display: flex; flex-direction: column; align-items: center; }
+
+/* The ground: near black, with fine lines that hold the page in place. The app windows stay pure black on it. */
+.cx { --ground: #060608; }
+.rails { position: absolute; inset: 0; z-index: -1; width: min(1400px, 100% - 24px); margin: 0 auto; pointer-events: none; border: solid rgba(255, 255, 255, .055); border-width: 0 1px; }
+.cx { position: relative; }
+.cx-sec::before, .cx .end::before { content: ""; position: absolute; top: 0; left: 50%; width: min(1400px, 100vw - 24px); height: 13px; transform: translate(-50%, -6px); pointer-events: none;
+  background: linear-gradient(rgba(255, 255, 255, .5), rgba(255, 255, 255, .5)) 0 0 / 1px 13px no-repeat, linear-gradient(rgba(255, 255, 255, .5), rgba(255, 255, 255, .5)) 100% 0 / 1px 13px no-repeat, linear-gradient(90deg, rgba(255, 255, 255, .5) 7px, rgba(255, 255, 255, .055) 7px calc(100% - 7px), rgba(255, 255, 255, .5) calc(100% - 7px)) 0 6px / 100% 1px no-repeat; }
+.cx .end { position: relative; }
+.cx-sec::after { content: ""; position: absolute; inset: 0; z-index: -1; pointer-events: none; background: radial-gradient(60% 46% at 50% 54%, rgba(176, 166, 236, .06), transparent 75%); }
+.engrave { position: absolute !important; z-index: -1; width: 1240px; height: 1240px; top: 50%; left: 50%; margin: -620px; fill: none; stroke: rgba(222, 216, 255, .075); stroke-width: .8; pointer-events: none; }
+.engrave.left { margin-left: -1080px; } .engrave.right { margin-left: -160px; }
+.cx-hero { position: relative; text-align: center; padding: 44px 0 150px; display: flex; flex-direction: column; align-items: center; }
 .cx-hero h1 { font-size: clamp(44px, 5.1vw, 78px); text-wrap: balance; }
 .cx-hero > p { margin-top: 16px; font-size: 20px; color: var(--text-2); }
 .cx-hero .cta { margin: 24px 0 34px; justify-content: center; }
@@ -62,16 +73,28 @@
 .sc-fly .fly-card { display: flex; flex-direction: column; justify-content: space-between; align-items: flex-start; padding: 16px 18px; white-space: nowrap; overflow: hidden; }
 .sc-cursor { position: absolute; left: 0; top: 0; z-index: 9; fill: #fff; stroke: #000; stroke-width: 1.2; transform-origin: 0 0; filter: drop-shadow(0 6px 10px #000a); opacity: 0; }
 
-.sc-step { --on: 0; --p: 0; position: absolute; top: 0; padding-bottom: 13px; font-size: 25px; font-weight: 600; letter-spacing: -.035em; text-align: left; color: rgba(255, 255, 255, calc(.36 + var(--on) * .64)); }
-.sc-step i { position: absolute; inset: auto 0 0; height: 2px; border-radius: 2px; background: linear-gradient(90deg, #ddd5ff, #c4ece6, #f4d4e8) 0 0 / calc(var(--p) * 100%) 100% no-repeat, rgba(255, 255, 255, .12); }
-.sc-step.s1 { left: 0; width: 340px; } .sc-step.s2 { left: 430px; width: 380px; } .sc-step.s3 { left: 900px; width: 340px; }
-.sc-pause { position: absolute; right: 0; bottom: -52px; z-index: 6; width: 36px; height: 36px; display: grid; place-items: center; background: none; border: 1px solid var(--line); border-radius: 50%; color: var(--text-2); cursor: pointer; }
-.sc-pause:hover { color: #fff; border-color: var(--line-strong); }
-.sc-pause:not([data-paused]) svg:last-child, .sc-pause[data-paused] svg:first-child { display: none; }
+.sc-scan { position: absolute; left: 0; top: 0; bottom: 0; z-index: 30; width: 2px; background: linear-gradient(transparent, #fff 20% 80%, transparent); box-shadow: 0 0 40px 6px rgba(214, 205, 255, .65); opacity: 0; pointer-events: none; }
+
+/* Beats: how far along the scene is, and the way to move through it. */
+.sc-beats { position: relative; z-index: 6; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 14px; width: min(760px, var(--stage, 100%)); margin: 0 auto 34px; }
+.sc-beats.spread { grid-template-columns: var(--columns); gap: 0; width: var(--stage, 100%); margin-bottom: 14px; }
+.sc-beats.spread button:nth-child(2) { grid-column: 3; } .sc-beats.spread button:nth-child(3) { grid-column: 5; }
+.sc-beats button { --p: 0; --new: 0; position: relative; display: flex; align-items: flex-end; min-height: 48px; padding: 0 0 14px; border: 0; background: none; font: 600 22px/1.12 var(--font); letter-spacing: -.035em; text-align: left; color: rgba(255, 255, 255, .42); cursor: pointer; transition: color .25s; }
+.sc-beats button:hover { color: rgba(255, 255, 255, .8); } .sc-beats button[aria-current] { color: #fff; }
+.sc-beats button span { text-shadow: 0 0 24px rgba(214, 205, 255, calc(var(--new) * .9)); }
+.sc-beats i { position: absolute; inset: auto 0 0; height: 3px; border-radius: 3px; background: linear-gradient(90deg, #ddd5ff, #c4ece6, #f4d4e8) 0 0 / calc(var(--p) * 100%) 100% no-repeat, rgba(255, 255, 255, .13); transition: height .15s; }
+.sc-beats button:hover i { height: 5px; }
+.sc-beats i::after { content: ""; position: absolute; left: calc(var(--p) * 100%); top: 50%; width: 9px; height: 9px; margin: -4.5px; border-radius: 50%; background: #fff; box-shadow: 0 0 calc(12px + var(--new) * 22px) calc(1px + var(--new) * 6px) #d3cdff; opacity: 0; } .sc-beats [aria-current] i::after { opacity: 1; }
+
+.sc-pause { position: absolute; right: 0; bottom: -56px; z-index: 6; min-width: 40px; height: 40px; padding: 0 12px; display: flex; align-items: center; justify-content: center; gap: 8px; background: #0b0b0e; border: 1px solid var(--line-strong); border-radius: 20px; font: 500 14px var(--font); color: var(--text-2); cursor: pointer; }
+.sc-pause:hover { color: #fff; border-color: rgba(255, 255, 255, .35); }
+.sc-pause > * { display: none; } .sc-pause[data-state="playing"] svg:nth-of-type(1), .sc-pause[data-state="paused"] svg:nth-of-type(2), .sc-pause[data-state="done"] svg:nth-of-type(3), .sc-pause[data-state="done"] span { display: block; }
+.sc-pause[data-state="done"] { color: #fff; padding: 0 16px; }
 
 /* ---- the other sections ---- */
-.cx-sec { padding: 110px 0; text-align: center; display: flex; flex-direction: column; align-items: center; }
-.cx-sec .sc { margin: 52px 0 30px; }
+.cx-sec { position: relative; min-height: 128svh; padding: 150px 0; text-align: center; display: flex; flex-direction: column; align-items: center; justify-content: center; }
+.cx-hero > *, .cx-sec > * { position: relative; }
+.cx-sec .sc { margin: 46px 0 34px; }
 .cx-sec h2 { padding: 0 20px; font-size: clamp(38px, 5vw, 72px); }
 .more-link { color: var(--accent-ink); font-size: 17px; text-decoration: none; } .more-link::after { content: " →"; } .more-link:hover { text-decoration: underline; }
 .fine { font-size: 17px; color: var(--text-2); margin-bottom: 10px; }
@@ -93,7 +116,6 @@
 .kp-ico { flex: none; height: 24px; width: 24px; overflow: hidden; border-radius: 6px; display: grid; place-items: center; background: var(--pearl); color: var(--on-pearl); }
 
 /* use */
-.sc-step.u1 { left: 0; width: 300px; } .sc-step.u2 { left: 410px; width: 340px; } .sc-step.u3 { left: 860px; width: 300px; }
 .us-pane { top: 64px; width: 300px; height: 370px; font-size: 14px; } .us-code { left: 0; } .us-stripe { left: 860px; } .us-pane p { padding: 20px 20px 0; white-space: nowrap; }
 .us-dim { color: var(--text-3); } .us-pane .pane-top .us-brand { font-size: 20px; font-weight: 700; color: #fff; margin: 0; letter-spacing: -.04em; }
 .us-pane .us-ok { position: absolute; left: 0; bottom: 20px; display: flex; align-items: center; gap: 8px; font: 600 18px var(--font); } .us-ok svg { color: var(--ok); }
@@ -121,5 +143,6 @@
 
 @media (max-width: 860px) {
   .cx-hero > p { font-size: 17px; max-width: 26ch; } .cx .sc { width: 100%; } .sc-view { overflow: hidden; overflow: clip; overflow-clip-margin: 60px; } .sc-pause { right: 20px; }
-  .cx-sec { padding: 72px 0; } .cx-sec .sc { margin: 36px 0 72px; } .fine { max-width: 30ch; }
+  .cx-sec { min-height: 0; padding: 130px 0; } .cx-sec .sc { margin: 34px 0 84px; } .engrave { width: 760px; height: 760px; margin: -380px; } .engrave.left { margin-left: -560px; } .engrave.right { margin-left: -200px; }
+  .sc-beats, .sc-beats.spread { grid-template-columns: none; gap: 10px; margin-bottom: 20px; } .sc-beats.spread button:nth-child(n) { grid-column: auto; } .sc-beats button { font-size: 15px; letter-spacing: -.02em; min-height: 46px; padding-bottom: 11px; } .fine { max-width: 30ch; }
 }

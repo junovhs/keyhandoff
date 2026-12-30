@@ -10,7 +10,7 @@ import Win from "./Win.astro";
 import Vault from "./Vault.astro";
 const keys = ["Stripe", "OpenAI"];
 ---
-<Stage name="handoff" w={1240} h={524} label="Ben seals a Stripe key for Ann in KeyHandoff and drops it into Slack. Slack only holds encrypted bytes. Ann's KeyHandoff opens it and keeps the key.">
+<Stage name="handoff" w={1240} h={524} beats={[["Ben seals it", 0], ["Slack sees noise", 5], ["Ann has it", 7.7]]} columns="340fr 90fr 380fr 90fr 340fr" label="Ben seals a Stripe key for Ann in KeyHandoff and drops it into Slack. Slack only holds encrypted bytes. Ann's KeyHandoff opens it and keeps the key.">
       <div class="sc-rail"><i></i></div>
 
       <Win class="sc-ben" id="sc-ben">
@@ -52,9 +52,5 @@ const keys = ["Stripe", "OpenAI"];
           <div class="fly-card"><span class="key-card-mark"><IdCard size={30} strokeWidth={1.5} /><KeyRound size={15} strokeWidth={2.2} /></span><span><strong>Key for Ann</strong><small>Key for Ann.handoff</small></span></div>
         </div>
       </div>
-
-      <div class="sc-step s1" data-step><i></i>Ben seals it</div>
-      <div class="sc-step s2" data-step><i></i>Slack sees noise</div>
-      <div class="sc-step s3" data-step><i></i>Ann has it</div>
 </Stage>
 <script>import "../../scripts/handoff";</script>
